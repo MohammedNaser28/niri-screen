@@ -2,7 +2,7 @@
 name = "niri-display-manager"
 version = "0.1.0"
 edition = "2021"
-description = "TUI display manager for niri Wayland compositor, inspired by nwg-displays"
+description = "Terminal-first Niri display manager (TUI and CLI)"
 
 [dependencies]
 ratatui = "0.29"
@@ -12,4 +12,5 @@ serde_json = "1"
 anyhow = "1"
 kdl = { version = "6", features = ["v1-fallback"] }
 thiserror = "2"
+clap = { version = "4", features = ["derive"] }
 
