@@ -28,6 +28,17 @@ pub enum ApplyMode {
     LiveAndPersistent,
 }
 
+/// Status line severity. TUI maps these to color; text remains the source of
+/// meaning when color is unavailable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StatusKind {
+    #[default]
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
 /// Application state shared by frontends. Widget types (`Frame`, `Rect`,
 /// `ListState`, key/mouse events) stay in the TUI.
 #[derive(Debug, Default)]
@@ -38,7 +49,7 @@ pub struct AppState {
     pub draft: Option<OutputSettings>,
     pub dirty: bool,
     pub status: Option<String>,
-    pub status_is_error: bool,
+    pub status_kind: StatusKind,
 }
 
 #[derive(Debug)]
@@ -79,6 +90,10 @@ impl Core {
 
     /// Re-fetch outputs and focus, keeping the current draft so dirty can be
     /// recomputed against actual Niri state.
+    pub fn reload_observed(&mut self) -> Result<()> {
+        self.refresh_inner(true)
+    }
+
     fn refresh_keep_draft(&mut self) -> Result<()> {
         self.refresh_inner(true)
     }
@@ -87,7 +102,7 @@ impl Core {
         let keep = self.state.selected.clone();
         let keep_draft_val = keep_draft.then(|| self.state.draft.clone()).flatten();
         let status = self.state.status.clone();
-        let status_is_error = self.state.status_is_error;
+        let status_kind = self.state.status_kind;
         let outputs = self
             .backend
             .outputs()
@@ -123,7 +138,7 @@ impl Core {
             draft,
             dirty,
             status,
-            status_is_error,
+            status_kind,
         };
         Ok(())
     }
@@ -168,16 +183,27 @@ impl Core {
         self.state.dirty = true;
     }
 
-    pub fn status(&self) -> Option<(&str, bool)> {
+    pub fn status(&self) -> Option<(&str, StatusKind)> {
         self.state
             .status
             .as_deref()
-            .map(|s| (s, self.state.status_is_error))
+            .map(|s| (s, self.state.status_kind))
     }
 
     pub fn set_status(&mut self, message: impl Into<String>, is_error: bool) {
+        self.set_status_kind(
+            message,
+            if is_error {
+                StatusKind::Error
+            } else {
+                StatusKind::Success
+            },
+        );
+    }
+
+    pub fn set_status_kind(&mut self, message: impl Into<String>, kind: StatusKind) {
         self.state.status = Some(message.into());
-        self.state.status_is_error = is_error;
+        self.state.status_kind = kind;
     }
 
     pub fn select_index(&mut self, idx: usize) {

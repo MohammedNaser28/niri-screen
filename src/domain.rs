@@ -35,6 +35,15 @@ impl MilliHz {
     pub fn format_hz(self) -> String {
         format!("{:.3} Hz", self.as_hz())
     }
+
+    /// Compact label: `"144 Hz"` when whole, otherwise `"143.981 Hz"`.
+    pub fn format_hz_compact(self) -> String {
+        if self.0.is_multiple_of(1000) {
+            format!("{} Hz", self.0 / 1000)
+        } else {
+            self.format_hz()
+        }
+    }
 }
 
 /// Output scale factor, e.g. `1.25`.
@@ -143,6 +152,129 @@ impl OutputUpdate {
             && self.transform.is_none()
             && self.enabled.is_none()
     }
+
+    /// Number of requested fields in this patch.
+    pub fn field_count(&self) -> usize {
+        usize::from(self.mode.is_some())
+            + usize::from(self.scale.is_some())
+            + usize::from(self.position.is_some())
+            + usize::from(self.transform.is_some())
+            + usize::from(self.enabled.is_some())
+    }
+}
+
+/// One human-readable pending change, derived from a sparse update.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingChange {
+    pub field: &'static str,
+    pub from: String,
+    pub to: String,
+}
+
+impl PendingChange {
+    pub fn line(&self) -> String {
+        format!("{}  {} -> {}", self.field, self.from, self.to)
+    }
+}
+
+/// Unique (width, height) pairs, largest first. Duplicate refresh rates collapse.
+pub fn unique_resolutions(modes: &[Mode]) -> Vec<(u32, u32)> {
+    let mut v: Vec<(u32, u32)> = Vec::new();
+    for m in modes {
+        let pair = (m.width, m.height);
+        if !v.contains(&pair) {
+            v.push(pair);
+        }
+    }
+    v.sort_by_key(|(w, h)| std::cmp::Reverse(*w * *h));
+    v
+}
+
+/// Modes matching a resolution, highest refresh first.
+pub fn modes_for_resolution(modes: &[Mode], width: u32, height: u32) -> Vec<Mode> {
+    let mut v: Vec<Mode> = modes
+        .iter()
+        .copied()
+        .filter(|m| m.width == width && m.height == height)
+        .collect();
+    v.sort_by_key(|m| std::cmp::Reverse(m.refresh));
+    v
+}
+
+/// Pick a mode for `width`x`height`, preferring `prefer` refresh, then the
+/// preferred flag, then the highest refresh.
+pub fn select_mode(
+    modes: &[Mode],
+    width: u32,
+    height: u32,
+    prefer: Option<MilliHz>,
+) -> Option<Mode> {
+    let cand = modes_for_resolution(modes, width, height);
+    if let Some(r) = prefer {
+        if let Some(m) = cand.iter().find(|m| m.refresh == r) {
+            return Some(*m);
+        }
+    }
+    cand.iter()
+        .find(|m| m.preferred)
+        .copied()
+        .or_else(|| cand.first().copied())
+}
+
+/// Compact pending-change list from observed state vs a draft.
+pub fn pending_changes(output: &Output, draft: &OutputSettings) -> Vec<PendingChange> {
+    let u = draft.diff_from_observed(output);
+    let mut out = Vec::new();
+    if let Some(mode) = u.mode {
+        let old = output.current;
+        if old.map(|m| (m.width, m.height)) != Some((mode.width, mode.height)) {
+            out.push(PendingChange {
+                field: "Resolution",
+                from: old
+                    .map(|m| format!("{} x {}", m.width, m.height))
+                    .unwrap_or_else(|| "-".into()),
+                to: format!("{} x {}", mode.width, mode.height),
+            });
+        }
+        if old.map(|m| m.refresh) != Some(mode.refresh) {
+            out.push(PendingChange {
+                field: "Refresh",
+                from: old
+                    .map(|m| m.refresh.format_hz_compact())
+                    .unwrap_or_else(|| "-".into()),
+                to: mode.refresh.format_hz_compact(),
+            });
+        }
+    }
+    if let Some(scale) = u.scale {
+        out.push(PendingChange {
+            field: "Scale",
+            from: format!("{:.2}", output.scale.0),
+            to: format!("{:.2}", scale.0),
+        });
+    }
+    if let Some(pos) = u.position {
+        out.push(PendingChange {
+            field: "Position",
+            from: format!("{}, {}", output.position.x, output.position.y),
+            to: format!("{}, {}", pos.x, pos.y),
+        });
+    }
+    if let Some(t) = u.transform {
+        out.push(PendingChange {
+            field: "Transform",
+            from: output.transform.display().to_string(),
+            to: t.display().to_string(),
+        });
+    }
+    if let Some(en) = u.enabled {
+        out.push(PendingChange {
+            field: "Enabled",
+            from: if output.enabled { "Yes" } else { "No" }.into(),
+            to: if en { "Yes" } else { "No" }.into(),
+        });
+    }
+    out
 }
 
 /// Output settings independent of whether they came from Niri, config.kdl,
@@ -650,6 +782,8 @@ mod tests {
         assert_eq!(MilliHz(144000).format_hz(), "144.000 Hz");
         assert_eq!(MilliHz(59951).format_hz(), "59.951 Hz");
         assert_eq!(MilliHz(60000).format_hz(), "60.000 Hz");
+        assert_eq!(MilliHz(144000).format_hz_compact(), "144 Hz");
+        assert_eq!(MilliHz(59951).format_hz_compact(), "59.951 Hz");
     }
 
     #[test]
@@ -808,6 +942,57 @@ mod tests {
         assert!(patch.position.is_none());
         assert!(patch.transform.is_none());
         assert!(patch.enabled.is_none());
+    }
+
+    #[test]
+    fn unique_resolutions_collapse_refresh_duplicates() {
+        let modes = vec![
+            Mode {
+                width: 1920,
+                height: 1080,
+                refresh: MilliHz(144000),
+                preferred: true,
+            },
+            Mode {
+                width: 1920,
+                height: 1080,
+                refresh: MilliHz(60000),
+                preferred: false,
+            },
+            Mode {
+                width: 2560,
+                height: 1440,
+                refresh: MilliHz(59951),
+                preferred: true,
+            },
+        ];
+        assert_eq!(unique_resolutions(&modes), vec![(2560, 1440), (1920, 1080)]);
+        let picked = select_mode(&modes, 1920, 1080, Some(MilliHz(60000))).unwrap();
+        assert_eq!(picked.refresh, MilliHz(60000));
+        let pref = select_mode(&modes, 1920, 1080, None).unwrap();
+        assert!(pref.preferred);
+    }
+
+    #[test]
+    fn pending_changes_lists_only_diffs() {
+        let mut out = output("eDP-1", true, 0, 0);
+        let mode = Mode {
+            width: 1920,
+            height: 1080,
+            refresh: MilliHz(144000),
+            preferred: true,
+        };
+        out.modes.push(mode);
+        out.current = Some(mode);
+        let mut draft = OutputSettings::from_observed(&out);
+        assert!(pending_changes(&out, &draft).is_empty());
+        draft.scale = Scale(1.25);
+        draft.position = Position { x: 100, y: 0 };
+        let lines = pending_changes(&out, &draft);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].field, "Scale");
+        assert!(lines[0].line().contains("1.00"));
+        assert!(lines[0].line().contains("1.25"));
     }
 
     #[test]
