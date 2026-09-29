@@ -8,14 +8,22 @@ use super::theme::Theme;
 pub fn help_lines() -> Vec<Line<'static>> {
     vec![
         Line::from("Navigation"),
-        Line::from("  Up/Down  k/j     Select output / nudge"),
+        Line::from("  Up/Down  k/j     Select output"),
         Line::from("  Tab / BackTab    Next / previous field"),
-        Line::from("  Left/Right h/l   Adjust value or position"),
+        Line::from(""),
+        Line::from("Layout"),
+        Line::from("  Click / drag     Grab a monitor and move it"),
+        Line::from("  m / Enter        Start moving selected monitor"),
+        Line::from("  Arrows / hjkl    Move (while moving)"),
+        Line::from("  Shift+direction  10 px"),
+        Line::from("  Ctrl+direction   100 px"),
+        Line::from("  Enter            Finish move"),
+        Line::from("  Esc              Cancel move (position only)"),
+        Line::from("  f                Fit layout (includes world origin 0,0)"),
         Line::from(""),
         Line::from("Editing"),
-        Line::from("  Enter            Toggle / start text edit"),
-        Line::from("  Shift+Arrows     Larger position step (10px)"),
-        Line::from("  Drag             Move selected display"),
+        Line::from("  Enter on Position  Edit X then Y"),
+        Line::from("  Enter on Scale     Type a scale value"),
         Line::from(""),
         Line::from("Actions"),
         Line::from("  L                Apply live (runtime only)"),
@@ -25,13 +33,14 @@ pub fn help_lines() -> Vec<Line<'static>> {
         Line::from("  Ctrl+Shift+S     Live + save"),
         Line::from("  r                Refresh Niri state"),
         Line::from("  ?                This help"),
-        Line::from("  q / Esc          Quit (confirms if dirty)"),
+        Line::from("  q                Quit (confirms if dirty)"),
+        Line::from("  Esc              Quit if not moving"),
     ]
 }
 
 pub fn draw_help(f: &mut Frame, area: Rect, theme: &Theme) {
-    let width = 52u16.min(area.width.saturating_sub(4)).max(20);
-    let height = 22u16.min(area.height.saturating_sub(2)).max(8);
+    let width = 56u16.min(area.width.saturating_sub(4)).max(20);
+    let height = 28u16.min(area.height.saturating_sub(2)).max(8);
     let x = area.x + area.width.saturating_sub(width) / 2;
     let y = area.y + area.height.saturating_sub(height) / 2;
     let rect = Rect {

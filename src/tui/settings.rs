@@ -99,8 +99,12 @@ impl App {
                 height: 1,
             };
             self.hits.fields.push((*focus, row));
+            // Fixed-width keyboard-focus gutter: always 2 cells, so the
+            // focused row never shifts geometry. Visible with or without
+            // color support; the color highlight is applied on top.
             f.render_widget(
-                Paragraph::new(text.as_str()).style(theme.field(self.focus == *focus)),
+                Paragraph::new(format!("{}{text}", focus_gutter(self.focus == *focus)))
+                    .style(theme.field(self.focus == *focus)),
                 row,
             );
             y = y.saturating_add(1);
@@ -163,12 +167,41 @@ impl App {
             y = y.saturating_add(1);
         }
 
+        // Draft-layout overlap warning: Niri would silently reposition
+        // overlapping outputs, so the problem is shown while editing and
+        // Apply refuses it. Restrained to two lines; Apply reports the rest.
+        for ov in self.core.layout_overlaps().iter().take(2) {
+            if y >= inner.bottom() {
+                break;
+            }
+            f.render_widget(
+                Paragraph::new(format!(
+                    "! Overlap: {} overlaps {} by {}x{}px",
+                    ov.first, ov.second, ov.overlap.x_overlap, ov.overlap.y_overlap,
+                ))
+                .style(theme.warning),
+                Rect {
+                    x: inner.x,
+                    y,
+                    width: inner.width,
+                    height: 1,
+                },
+            );
+            y = y.saturating_add(1);
+        }
+
         if y < inner.bottom() {
             y = y.saturating_add(1);
         }
         if y < inner.bottom() {
+            let total = self.core.pending_change_count();
+            let label = if total == 0 {
+                "Apply  No changes".to_string()
+            } else {
+                format!("Apply ({total} pending)")
+            };
             f.render_widget(
-                Paragraph::new("Apply").style(theme.muted),
+                Paragraph::new(label).style(theme.muted),
                 Rect {
                     x: inner.x,
                     y,
@@ -279,14 +312,32 @@ fn scale_bar(value: f64, width: u16) -> String {
     s
 }
 
+/// Fixed-width keyboard-focus gutter for settings rows. Always exactly 2
+/// cells (`"> "` focused, `"  "` otherwise) so focus never shifts layout
+/// geometry. Text-based, so it works with or without color support.
+pub(super) fn focus_gutter(focused: bool) -> &'static str {
+    if focused {
+        "> "
+    } else {
+        "  "
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::scale_bar;
+    use super::{focus_gutter, scale_bar};
 
     #[test]
     fn scale_bar_marks_midpoint() {
         let s = scale_bar(1.25, 24);
         assert!(s.contains('*'));
         assert!(s.contains('-'));
+    }
+
+    #[test]
+    fn focus_gutter_is_fixed_width() {
+        assert_eq!(focus_gutter(true), "> ");
+        assert_eq!(focus_gutter(false), "  ");
+        assert_eq!(focus_gutter(true).len(), focus_gutter(false).len());
     }
 }
