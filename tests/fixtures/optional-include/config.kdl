@@ -1,0 +1,6 @@
+// Absent file is fine: optional include.
+include optional=true "absent.kdl"
+
+output "eDP-1" {
+    scale 1
+}

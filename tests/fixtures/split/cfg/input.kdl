@@ -1,0 +1,8 @@
+// Input settings live here.
+input {
+    keyboard {
+        xkb {
+            layout "us,ara"
+        }
+    }
+}
