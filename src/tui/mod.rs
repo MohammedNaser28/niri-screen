@@ -2,6 +2,7 @@ mod canvas;
 mod focus;
 mod help;
 mod input;
+mod interact;
 mod layout;
 mod outputs;
 mod settings;
@@ -17,11 +18,11 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
-use crate::core::{ApplyMode, Core, StatusKind};
-use crate::domain::pending_changes;
+use crate::core::{ApplyMode, ApplyPendingReport, Core, StatusKind};
 
 use focus::Focus;
-use layout::{classify, split_body};
+use interact::Interaction;
+use layout::{classify, split_body, Fit};
 use theme::Theme;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -37,17 +38,6 @@ enum Overlay {
     None,
     Help,
     QuitConfirm,
-}
-
-struct DragState {
-    output_name: String,
-    orig_x: i32,
-    orig_y: i32,
-    mouse_col: u16,
-    mouse_row: u16,
-    origin_x: f64,
-    origin_y: f64,
-    scale: f64,
 }
 
 #[derive(Default)]
@@ -66,9 +56,11 @@ pub struct App {
     input_mode: InputMode,
     overlay: Overlay,
     edit_buffer: String,
-    drag_state: Option<DragState>,
+    interaction: Interaction,
+    hovered: Option<String>,
     hits: Hits,
     theme: Theme,
+    viewport: Option<Fit>,
     quit: bool,
 }
 
@@ -86,9 +78,11 @@ impl App {
             input_mode: InputMode::None,
             overlay: Overlay::None,
             edit_buffer: String::new(),
-            drag_state: None,
+            interaction: Interaction::Idle,
+            hovered: None,
             hits: Hits::default(),
             theme: Theme::default_theme(),
+            viewport: None,
             quit: false,
         })
     }
@@ -102,45 +96,36 @@ impl App {
     }
 
     fn select_output(&mut self, idx: usize) {
+        if self.interaction.is_moving() {
+            return;
+        }
+        let already = self
+            .core
+            .outputs()
+            .get(idx)
+            .is_some_and(|o| self.core.selected_name() == Some(o.name.as_str()));
+        if already {
+            return;
+        }
         self.core.select_index(idx);
     }
 
     fn apply(&mut self, mode: ApplyMode) {
-        match self.core.apply_selected(mode) {
-            Ok(()) => {
-                let msg = match mode {
-                    ApplyMode::Live => format!(
-                        "{} updated live (not written to config)",
-                        self.current_output_name()
-                    ),
-                    ApplyMode::Persistent => {
-                        format!(
-                            "Configuration saved and reloaded ({})",
-                            self.current_output_name()
-                        )
-                    }
-                    ApplyMode::LiveAndPersistent => {
-                        format!(
-                            "{} applied live and saved to config",
-                            self.current_output_name()
-                        )
-                    }
-                };
-                self.core.set_status_kind(msg, StatusKind::Success);
-            }
+        let report = match self.core.apply_pending(mode) {
+            Ok(report) => report,
             Err(e) => {
-                let msg = format!("{e:#}");
-                let kind = if msg.contains("Applied:")
-                    || msg.contains("runtime was updated")
-                    || msg.contains("configuration written")
-                {
-                    StatusKind::Warning
-                } else {
-                    StatusKind::Error
-                };
-                self.core.set_status_kind(format!("Failed:\n{msg}"), kind);
+                self.core
+                    .set_status_kind(format!("Failed:\n{e:#}"), StatusKind::Error);
+                return;
             }
+        };
+        if report.is_empty() {
+            self.core
+                .set_status_kind("No changes to apply.", StatusKind::Info);
+            return;
         }
+        let (msg, kind) = format_apply_report(&report, mode);
+        self.core.set_status_kind(msg, kind);
     }
 
     pub fn run(&mut self) -> Result<()> {
@@ -211,11 +196,7 @@ impl App {
     fn draw_header(&self, f: &mut Frame, area: Rect) {
         let ver = env!("CARGO_PKG_VERSION");
         let dirty = if self.core.is_dirty() {
-            let n = self
-                .core
-                .selected()
-                .and_then(|o| self.core.draft().map(|d| pending_changes(o, d).len()))
-                .unwrap_or(0);
+            let n = self.core.pending_change_count();
             format!("  {n} pending")
         } else {
             String::new()
@@ -229,14 +210,42 @@ impl App {
     }
 
     fn draw_footer(&self, f: &mut Frame, area: Rect) {
-        let help = Line::from(vec![
-            Span::raw(" Tab field  "),
-            Span::raw("Arrows edit  "),
-            Span::raw("L/S/B apply  "),
-            Span::raw("r refresh  "),
-            Span::raw("? help  "),
-            Span::raw("q quit"),
-        ]);
+        let help = if let Some(m) = self.interaction.moving() {
+            let pos = self
+                .core
+                .draft()
+                .map(|d| format!("{}, {}", d.position.x, d.position.y))
+                .unwrap_or_else(|| "-".into());
+            Line::from(vec![
+                Span::styled(
+                    format!(" Moving {}  Position {}  ", m.output_name, pos),
+                    self.theme.warning,
+                ),
+                Span::raw("Enter finish  Esc cancel  Shift 10px  Ctrl 100px"),
+            ])
+        } else {
+            // Always name the keyboard-focus target: color alone is not
+            // enough to know where keypresses will go (arrows move the
+            // monitor on Layout/Position, but adjust the focused setting
+            // everywhere else).
+            let focus_text = match self.input_mode {
+                InputMode::None => format!("  Focus: {}", self.focus.name()),
+                InputMode::EditingScale => "  Editing scale (Enter confirm, Esc cancel)".into(),
+                InputMode::EditingX | InputMode::EditingY => {
+                    "  Editing position (Enter confirm, Esc cancel)".into()
+                }
+            };
+            Line::from(vec![
+                Span::raw(" Tab field  "),
+                Span::raw("m move  "),
+                Span::raw("f fit  "),
+                Span::raw("Drag  "),
+                Span::raw("L/S/B apply  "),
+                Span::raw("? help  "),
+                Span::raw("q quit"),
+                Span::styled(focus_text, self.theme.accent),
+            ])
+        };
         f.render_widget(Paragraph::new(help).style(self.theme.muted), area);
     }
 
@@ -255,11 +264,218 @@ impl App {
         } else {
             Rect::new(0, 0, 0, 0)
         };
+        self.ensure_viewport();
         let theme = self.theme;
         self.draw_outputs(f, panes.outputs, &theme);
         if panes.layout.width >= 4 && panes.layout.height >= 3 {
             self.draw_canvas(f, panes.layout, &theme);
         }
         self.draw_settings(f, panes.settings, &theme);
+    }
+}
+
+/// Human-readable summary of what [`Core::apply_pending`] actually did.
+///
+/// Success messages name the applied outputs; partial failures name the
+/// failed outputs with their reasons instead of claiming success.
+fn format_apply_report(report: &ApplyPendingReport, mode: ApplyMode) -> (String, StatusKind) {
+    if report.is_empty() {
+        return ("No changes to apply.".to_string(), StatusKind::Info);
+    }
+    if report.failed.is_empty() {
+        let n = report.applied_change_count();
+        let change_word = if n == 1 { "change" } else { "changes" };
+        let header = match mode {
+            ApplyMode::Live => format!("Applied {n} pending {change_word} (live):"),
+            ApplyMode::Persistent => format!("Saved {n} pending {change_word}:"),
+            ApplyMode::LiveAndPersistent => {
+                format!("Applied live and saved {n} pending {change_word}:")
+            }
+        };
+        let mut lines = vec![header];
+        for entry in &report.applied {
+            lines.push(format!("  {} — {}", entry.name, field_summary(entry)));
+        }
+        if report.notes.is_empty() {
+            return (lines.join("\n"), StatusKind::Success);
+        }
+        lines.push("Note:".to_string());
+        for note in &report.notes {
+            lines.push(format!("  {note}"));
+        }
+        return (lines.join("\n"), StatusKind::Warning);
+    }
+    if report.applied.is_empty() {
+        let n = report.failed_change_count();
+        let change_word = if n == 1 { "change" } else { "changes" };
+        let mut lines = vec![format!("Failed to apply {n} pending {change_word}:")];
+        for entry in &report.failed {
+            lines.push(format!("  {} — {}", entry.name, one_line(&entry.error)));
+        }
+        return (lines.join("\n"), StatusKind::Error);
+    }
+    let total = report.total_change_count();
+    let done = report.applied_change_count();
+    let mut lines = vec![format!("Applied {done} of {total} changes")];
+    lines.push("Applied:".to_string());
+    for entry in &report.applied {
+        lines.push(format!("  {} — {}", entry.name, field_summary(entry)));
+    }
+    lines.push("Failed:".to_string());
+    for entry in &report.failed {
+        lines.push(format!("  {} — {}", entry.name, one_line(&entry.error)));
+    }
+    if !report.notes.is_empty() {
+        lines.push("Note:".to_string());
+        for note in &report.notes {
+            lines.push(format!("  {note}"));
+        }
+    }
+    (lines.join("\n"), StatusKind::Warning)
+}
+
+fn field_summary(entry: &crate::core::AppliedEntry) -> String {
+    let mut fields: Vec<&str> = entry.changes.iter().map(|c| c.field).collect();
+    fields.sort_unstable();
+    fields.dedup();
+    if fields.is_empty() {
+        "updated".to_string()
+    } else {
+        fields.join(", ")
+    }
+}
+
+fn one_line(error: &str) -> String {
+    error.lines().next().unwrap_or(error).trim().to_string()
+}
+
+#[cfg(test)]
+mod focus_indicator_tests {
+    use super::*;
+    use crate::config::ConfigStore;
+    use crate::domain::{MilliHz, Mode, Output, OutputName, Position, Scale, Transform};
+    use crate::niri::MockNiriBackend;
+    use ratatui::backend::TestBackend;
+
+    fn test_output(name: &str, x: i32) -> Output {
+        let mode = Mode {
+            width: 1920,
+            height: 1080,
+            refresh: MilliHz(144000),
+            preferred: true,
+        };
+        Output {
+            name: OutputName::from(name),
+            enabled: true,
+            modes: vec![mode],
+            current: Some(mode),
+            position: Position { x, y: 0 },
+            scale: Scale(1.0),
+            transform: Transform::Normal,
+            make: None,
+            model: None,
+        }
+    }
+
+    fn buffer_text(buf: &ratatui::buffer::Buffer) -> String {
+        let mut text = String::new();
+        for y in buf.area.y..buf.area.y + buf.area.height {
+            for x in buf.area.x..buf.area.x + buf.area.width {
+                text.push_str(buf[(x, y)].symbol());
+            }
+            text.push('\n');
+        }
+        text
+    }
+
+    #[test]
+    fn focused_settings_row_and_footer_name_the_focus_target() {
+        let backend =
+            MockNiriBackend::new(vec![test_output("eDP-1", 0), test_output("HDMI-A-1", 1920)]);
+        let dest = std::env::temp_dir().join(format!("ndm-focus-{}-readout", std::process::id()));
+        std::fs::create_dir_all(&dest).unwrap();
+        let src = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("simple");
+        for entry in std::fs::read_dir(&src).unwrap() {
+            let entry = entry.unwrap();
+            std::fs::copy(entry.path(), dest.join(entry.file_name())).unwrap();
+        }
+        let core =
+            Core::load(Box::new(backend), ConfigStore::new(dest.join("config.kdl"))).unwrap();
+        let mut app = App::new(core).unwrap();
+        app.focus = Focus::Transform;
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let text = buffer_text(terminal.backend().buffer());
+        // Fixed-width gutter marks exactly the focused row, with no color needed.
+        assert_eq!(text.matches("> Transform").count(), 1, "{text}");
+        // Footer names the focus target so arrows are never a surprise.
+        assert!(text.contains("Focus: Transform"), "{text}");
+        // Geometry is untouched: every other settings row keeps its gutter width.
+        assert!(text.contains("  Resolution"), "{text}");
+    }
+}
+
+#[cfg(test)]
+mod apply_report_tests {
+    use super::*;
+    use crate::domain::PendingChange;
+
+    fn change(field: &'static str) -> PendingChange {
+        PendingChange {
+            field,
+            from: "a".into(),
+            to: "b".into(),
+        }
+    }
+
+    #[test]
+    fn empty_report_is_no_changes() {
+        let report = ApplyPendingReport::default();
+        let (msg, kind) = format_apply_report(&report, ApplyMode::Persistent);
+        assert!(msg.contains("No changes"));
+        assert_eq!(kind, StatusKind::Info);
+    }
+
+    #[test]
+    fn success_names_applied_outputs_not_selection() {
+        let report = ApplyPendingReport {
+            mode: Some(ApplyMode::Persistent),
+            applied: vec![crate::core::AppliedEntry {
+                name: "eDP-1".into(),
+                changes: vec![change("Position")],
+            }],
+            failed: vec![],
+            notes: vec![],
+        };
+        let (msg, kind) = format_apply_report(&report, ApplyMode::Persistent);
+        assert!(msg.contains("eDP-1"), "{msg}");
+        assert!(msg.contains('1'), "{msg}");
+        assert!(!msg.contains("HDMI-A-1"), "{msg}");
+        assert_eq!(kind, StatusKind::Success);
+    }
+
+    #[test]
+    fn partial_reports_both_sides_as_warning() {
+        let report = ApplyPendingReport {
+            mode: Some(ApplyMode::Live),
+            applied: vec![crate::core::AppliedEntry {
+                name: "eDP-1".into(),
+                changes: vec![change("Position")],
+            }],
+            failed: vec![crate::core::FailedEntry {
+                name: "HDMI-A-1".into(),
+                changes: vec![change("Scale")],
+                error: "boom".into(),
+            }],
+            notes: vec![],
+        };
+        let (msg, kind) = format_apply_report(&report, ApplyMode::Live);
+        assert!(msg.contains("1 of 2"), "{msg}");
+        assert!(msg.contains("eDP-1"), "{msg}");
+        assert!(msg.contains("HDMI-A-1"), "{msg}");
+        assert_eq!(kind, StatusKind::Warning);
     }
 }

@@ -4,7 +4,8 @@ use crossterm::event::{
 };
 
 use super::focus::Focus;
-use super::layout::{contains, fit_world, world_to_term};
+use super::interact::{move_step, nudge_position, Interaction, MoveSession};
+use super::layout::{contains, hit_test};
 use super::App;
 use super::InputMode;
 use super::Overlay;
@@ -42,6 +43,10 @@ impl App {
             return self.handle_editing_key(key);
         }
 
+        if self.interaction.is_moving() {
+            return self.handle_move_key(key);
+        }
+
         match key.code {
             KeyCode::Char('q') => {
                 if self.core.is_dirty() {
@@ -58,6 +63,9 @@ impl App {
                 }
             }
             KeyCode::Char('?') => self.overlay = Overlay::Help,
+            KeyCode::Char('f') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.refit_viewport();
+            }
             KeyCode::Char('r') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                 match self.core.reload_observed() {
                     Ok(()) => self
@@ -70,6 +78,9 @@ impl App {
             }
             KeyCode::Tab => self.focus = self.focus.next(),
             KeyCode::BackTab => self.focus = self.focus.prev(),
+            KeyCode::Char('m') => {
+                self.begin_move(None);
+            }
             KeyCode::Char('l') | KeyCode::Char('L')
                 if !key.modifiers.contains(KeyModifiers::CONTROL) =>
             {
@@ -98,12 +109,91 @@ impl App {
         Ok(())
     }
 
-    fn step_pos(modifiers: KeyModifiers) -> i32 {
-        if modifiers.contains(KeyModifiers::SHIFT) {
-            10
-        } else {
-            1
+    fn handle_move_key(&mut self, key: KeyEvent) -> Result<()> {
+        match key.code {
+            KeyCode::Esc => self.cancel_move(),
+            KeyCode::Enter => self.complete_move(),
+            KeyCode::Char('q') => {
+                self.cancel_move();
+                if self.core.is_dirty() {
+                    self.overlay = Overlay::QuitConfirm;
+                } else {
+                    self.quit = true;
+                }
+            }
+            KeyCode::Char('?') => self.overlay = Overlay::Help,
+            KeyCode::Up | KeyCode::Char('k') => self.nudge_while_moving(0, -1, key.modifiers),
+            KeyCode::Down | KeyCode::Char('j') => self.nudge_while_moving(0, 1, key.modifiers),
+            KeyCode::Left | KeyCode::Char('h') => self.nudge_while_moving(-1, 0, key.modifiers),
+            KeyCode::Right | KeyCode::Char('l') => self.nudge_while_moving(1, 0, key.modifiers),
+            _ => {}
         }
+        Ok(())
+    }
+
+    fn begin_move(&mut self, mouse: Option<(u16, u16)>) {
+        if self.interaction.is_moving() {
+            return;
+        }
+        let Some(name) = self.core.selected_name().map(str::to_string) else {
+            return;
+        };
+        let enabled = self
+            .core
+            .selected()
+            .is_some_and(|o| self.core.draft().map(|d| d.enabled).unwrap_or(o.enabled));
+        if !enabled {
+            return;
+        }
+        let Some(pos) = self.core.draft().map(|d| (d.position.x, d.position.y)) else {
+            return;
+        };
+        self.ensure_viewport();
+        let fit = self.canvas_fit();
+        self.interaction = Interaction::Moving(MoveSession {
+            output_name: name,
+            start_x: pos.0,
+            start_y: pos.1,
+            fit,
+            mouse,
+        });
+        self.focus = Focus::Layout;
+    }
+
+    fn complete_move(&mut self) {
+        if !self.interaction.is_moving() {
+            return;
+        }
+        self.interaction = Interaction::Idle;
+        self.core.recompute_dirty();
+    }
+
+    fn cancel_move(&mut self) {
+        let Some(session) = self.interaction.moving().cloned() else {
+            return;
+        };
+        if let Some(d) = self.core.draft_mut() {
+            d.position.x = session.start_x;
+            d.position.y = session.start_y;
+        }
+        self.interaction = Interaction::Idle;
+        self.core.recompute_dirty();
+    }
+
+    fn nudge_while_moving(&mut self, dx: i32, dy: i32, modifiers: KeyModifiers) {
+        if self.interaction.moving().is_some_and(|m| m.mouse.is_some()) {
+            return;
+        }
+        let step = move_step(
+            modifiers.contains(KeyModifiers::SHIFT),
+            modifiers.contains(KeyModifiers::CONTROL),
+        );
+        if let Some(d) = self.core.draft_mut() {
+            let (x, y) = nudge_position(d.position.x, d.position.y, dx, dy, step);
+            d.position.x = x;
+            d.position.y = y;
+        }
+        self.core.recompute_dirty();
     }
 
     fn nudge(&mut self, dx: i32, dy: i32, modifiers: KeyModifiers) {
@@ -119,12 +209,10 @@ impl App {
                 }
             }
             Focus::Layout | Focus::Position => {
-                let step = Self::step_pos(modifiers);
-                if let Some(d) = self.core.draft_mut() {
-                    d.position.x += dx * step;
-                    d.position.y += dy * step;
-                    self.core.mark_dirty();
+                if !self.interaction.is_moving() {
+                    self.begin_move(None);
                 }
+                self.nudge_while_moving(dx, dy, modifiers);
             }
             Focus::Resolution if dy != 0 => self.cycle_resolution(dy),
             Focus::Refresh if dy != 0 => self.cycle_refresh(dy),
@@ -249,6 +337,7 @@ impl App {
 
     fn activate(&mut self) -> Result<()> {
         match self.focus {
+            Focus::Layout => self.begin_move(None),
             Focus::Enable => self.toggle_enable(),
             Focus::Scale => {
                 if let Some(s) = self.core.draft() {
@@ -337,8 +426,19 @@ impl App {
         }
         let col = event.column;
         let row = event.row;
+
+        if matches!(event.kind, MouseEventKind::Moved) {
+            if !self.interaction.is_moving() {
+                self.update_hover(col, row);
+            }
+            return Ok(());
+        }
+
         match event.kind {
             MouseEventKind::Down(MouseButton::Left) => {
+                if self.interaction.is_moving() {
+                    return Ok(());
+                }
                 if let Some(mode) = self.hit_apply(col, row) {
                     self.apply(mode);
                     return Ok(());
@@ -360,17 +460,10 @@ impl App {
                 if items.is_empty() {
                     return Ok(());
                 }
-                let worlds: Vec<_> = items.iter().map(|i| i.world).collect();
-                let fit = fit_world(&worlds, inner.width, inner.height);
-                let mut clicked = None;
-                for item in &items {
-                    let r = world_to_term(item.world, fit, inner);
-                    if contains(r, col, row) {
-                        clicked = Some(item.name.clone());
-                        break;
-                    }
-                }
-                if let Some(name) = clicked {
+                let named: Vec<(&str, _)> =
+                    items.iter().map(|i| (i.name.as_str(), i.world)).collect();
+                let fit = self.canvas_fit();
+                if let Some(name) = hit_test(&named, col, row, fit, inner) {
                     if let Some(pi) = self
                         .core
                         .outputs()
@@ -380,50 +473,47 @@ impl App {
                         self.select_output(pi);
                         self.focus = Focus::Layout;
                     }
-                    let pos = self
-                        .core
-                        .draft()
-                        .map(|s| (s.position.x, s.position.y))
-                        .unwrap_or((0, 0));
-                    self.drag_state = Some(super::DragState {
-                        output_name: name,
-                        orig_x: pos.0,
-                        orig_y: pos.1,
-                        mouse_col: col,
-                        mouse_row: row,
-                        origin_x: fit.origin_x,
-                        origin_y: fit.origin_y,
-                        scale: fit.scale,
-                    });
+                    self.begin_move(Some((col, row)));
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) => {
-                let drag = match self.drag_state.take() {
-                    Some(d) => d,
-                    None => return Ok(()),
-                };
-                if drag.output_name != self.current_output_name() {
-                    self.drag_state = None;
+                if self
+                    .interaction
+                    .moving()
+                    .is_some_and(|s| s.output_name != self.current_output_name())
+                {
+                    self.complete_move();
                     return Ok(());
                 }
-                let scale = drag.scale.max(1e-6);
-                let dc = (f64::from(event.column) - f64::from(drag.mouse_col)) / scale;
-                let dr = (f64::from(event.row) - f64::from(drag.mouse_row)) / scale;
+                let (x, y) = {
+                    let Some(session) = self.interaction.moving() else {
+                        return Ok(());
+                    };
+                    if session.mouse.is_none() {
+                        return Ok(());
+                    }
+                    session.position_for_mouse(event.column, event.row)
+                };
                 if let Some(d) = self.core.draft_mut() {
-                    d.position.x = drag.orig_x + dc.round() as i32;
-                    d.position.y = drag.orig_y + dr.round() as i32;
-                    self.core.mark_dirty();
+                    d.position.x = x;
+                    d.position.y = y;
                 }
-                self.drag_state = Some(drag);
+                self.core.recompute_dirty();
             }
-            MouseEventKind::Up(MouseButton::Left) => {
-                self.drag_state = None;
+            MouseEventKind::Up(MouseButton::Left)
+                if self.interaction.moving().is_some_and(|m| m.mouse.is_some()) =>
+            {
+                self.complete_move();
             }
-            MouseEventKind::ScrollUp if contains(self.hits.outputs, col, row) => {
+            MouseEventKind::ScrollUp
+                if contains(self.hits.outputs, col, row) && !self.interaction.is_moving() =>
+            {
                 let idx = self.selected_idx().saturating_sub(1);
                 self.select_output(idx);
             }
-            MouseEventKind::ScrollDown if contains(self.hits.outputs, col, row) => {
+            MouseEventKind::ScrollDown
+                if contains(self.hits.outputs, col, row) && !self.interaction.is_moving() =>
+            {
                 let max = self.core.outputs().len().saturating_sub(1);
                 let idx = self.selected_idx().saturating_add(1).min(max);
                 self.select_output(idx);
@@ -431,5 +521,16 @@ impl App {
             _ => {}
         }
         Ok(())
+    }
+
+    fn update_hover(&mut self, col: u16, row: u16) {
+        let inner = self.hits.layout_inner;
+        if inner.width < 4 || !contains(self.hits.layout, col, row) {
+            self.hovered = None;
+            return;
+        }
+        let items = self.canvas_items();
+        let named: Vec<(&str, _)> = items.iter().map(|i| (i.name.as_str(), i.world)).collect();
+        self.hovered = hit_test(&named, col, row, self.canvas_fit(), inner);
     }
 }

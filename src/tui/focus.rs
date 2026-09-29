@@ -43,6 +43,23 @@ impl Focus {
     pub fn is_apply(self) -> bool {
         matches!(self, Focus::ApplyLive | Focus::ApplySave | Focus::ApplyBoth)
     }
+
+    /// Short human-readable name for the footer focus readout.
+    pub fn name(self) -> &'static str {
+        match self {
+            Focus::Outputs => "Outputs",
+            Focus::Layout => "Layout",
+            Focus::Resolution => "Resolution",
+            Focus::Refresh => "Refresh",
+            Focus::Scale => "Scale",
+            Focus::Position => "Position",
+            Focus::Transform => "Transform",
+            Focus::Enable => "Enabled",
+            Focus::ApplyLive => "Apply: Live",
+            Focus::ApplySave => "Apply: Save",
+            Focus::ApplyBoth => "Apply: Both",
+        }
+    }
 }
 
 #[cfg(test)]
@@ -70,5 +87,13 @@ mod tests {
             assert_eq!(f.next().prev(), f);
             assert_eq!(f.prev().next(), f);
         }
+    }
+
+    #[test]
+    fn every_focus_has_a_distinct_readout_name() {
+        use std::collections::HashSet;
+        let names: HashSet<_> = Focus::ALL.iter().map(|f| f.name()).collect();
+        assert_eq!(names.len(), Focus::ALL.len());
+        assert!(names.iter().all(|n| !n.is_empty()));
     }
 }
