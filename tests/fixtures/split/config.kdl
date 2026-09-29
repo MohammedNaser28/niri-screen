@@ -1,0 +1,7 @@
+// Split config: outputs live in cfg/display.kdl.
+include "cfg/input.kdl"
+include "cfg/display.kdl"
+
+layout {
+    gaps 8
+}

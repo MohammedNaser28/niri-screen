@@ -1,0 +1,21 @@
+// ── header comment ──
+
+output "eDP-1" {
+    // preferred mode for coding
+    mode "1920x1080@144.000"
+    scale 1
+
+    position x=0 y=0
+} // end of laptop output
+
+
+output "HDMI-A-1" {
+    mode "2560x1440@59.951"
+    scale 1
+    position x=1920 y=0
+}
+
+
+layout {
+    gaps 8 // breathing room
+}

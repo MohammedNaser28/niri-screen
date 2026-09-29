@@ -1,0 +1,5 @@
+include "cfg/display.kdl"
+
+output "DP-1" {
+    scale 2
+}

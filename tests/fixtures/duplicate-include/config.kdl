@@ -1,0 +1,7 @@
+// Same file included twice: one definition site, not ambiguity.
+include "cfg/display.kdl"
+include "cfg/display.kdl"
+
+layout {
+    gaps 8
+}
