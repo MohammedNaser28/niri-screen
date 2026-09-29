@@ -8,8 +8,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use niri_display_manager::config::{ConfigError, ConfigStore, OutputUpdate};
-use niri_display_manager::types::Transform;
+use niri_display_manager::config::{ConfigError, ConfigStore, ConfigUpdate};
+use niri_display_manager::domain::Transform;
 
 fn fixtures() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -42,8 +42,8 @@ fn copy_dir(src: &Path, dest: &Path) {
     }
 }
 
-fn full_update() -> OutputUpdate {
-    OutputUpdate {
+fn full_update() -> ConfigUpdate {
+    ConfigUpdate {
         mode: Some("1920x1080@144.000".to_string()),
         scale: 1.25,
         x: 0,
@@ -239,7 +239,7 @@ fn golden_split_update_in_included_file() {
     let root = temp_copy("split", "split");
     let before_root = std::fs::read(root.join("config.kdl")).unwrap();
     let store = ConfigStore::new(root.join("config.kdl"));
-    let update = OutputUpdate {
+    let update = ConfigUpdate {
         mode: Some("2560x1440@59.951".to_string()),
         scale: 1.5,
         x: 2560,
@@ -267,7 +267,7 @@ fn golden_split_update_in_included_file() {
 fn golden_disable_renders_lone_off() {
     let root = temp_copy("disable", "simple");
     let store = ConfigStore::new(root.join("config.kdl"));
-    let update = OutputUpdate {
+    let update = ConfigUpdate {
         enabled: false,
         ..full_update()
     };
@@ -279,7 +279,7 @@ fn golden_disable_renders_lone_off() {
 fn golden_transform_insert() {
     let root = temp_copy("transform", "simple");
     let store = ConfigStore::new(root.join("config.kdl"));
-    let update = OutputUpdate {
+    let update = ConfigUpdate {
         transform: Transform::Flipped90,
         ..full_update()
     };

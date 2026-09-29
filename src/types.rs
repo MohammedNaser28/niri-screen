@@ -1,46 +1,49 @@
-#![allow(dead_code)]
+//! Niri runtime (JSON IPC) representation.
+//!
+//! These types mirror `niri msg --json outputs` / `focused-output` as closely
+//! as serde allows. Extra fields Niri may add are ignored. Conversion into
+//! [`crate::domain`] happens only at the backend boundary and must never leak
+//! into the TUI or application core.
 
-use anyhow::Result;
 use serde::Deserialize;
-use std::collections::HashMap;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct NiriOutputs {
     #[serde(flatten)]
-    pub outputs: HashMap<String, OutputInfo>,
+    pub outputs: std::collections::HashMap<String, NiriOutput>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct OutputInfo {
+pub struct NiriOutput {
     pub name: String,
-    pub modes: Vec<ModeInfo>,
-    #[serde(rename = "current_mode")]
-    pub current_mode: usize,
-    pub logical: LogicalInfo,
+    #[serde(default)]
+    pub make: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Serial can be a string, a number, or null depending on the monitor.
+    #[serde(default, deserialize_with = "opt_string")]
+    pub serial: Option<String>,
+    pub modes: Vec<NiriMode>,
+    /// Mode index into `modes`. `null` / missing when the output is off.
+    #[serde(default)]
+    pub current_mode: Option<usize>,
+    /// Present when the output is enabled; `null` when disabled.
+    #[serde(default)]
+    pub logical: Option<NiriLogical>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct ModeInfo {
+pub struct NiriMode {
     pub width: u32,
     pub height: u32,
     #[serde(rename = "refresh_rate")]
     pub refresh_rate: u32,
-}
-
-impl ModeInfo {
-    pub fn label(&self) -> String {
-        let hz = self.refresh_rate as f64 / 1000.0;
-        format!("{}x{}@{:.3}Hz", self.width, self.height, hz)
-    }
-
-    pub fn mode_string(&self) -> String {
-        let hz = self.refresh_rate as f64 / 1000.0;
-        format!("{}x{}@{:.3}", self.width, self.height, hz)
-    }
+    #[serde(default)]
+    pub is_preferred: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct LogicalInfo {
+pub struct NiriLogical {
     pub x: i32,
     pub y: i32,
     pub width: i32,
@@ -49,187 +52,78 @@ pub struct LogicalInfo {
     pub transform: String,
 }
 
-#[derive(Debug, Clone)]
-pub struct OutputSettings {
-    pub enable: bool,
-    pub mode_index: usize,
-    pub scale: f64,
-    pub x: i32,
-    pub y: i32,
-    pub transform: Transform,
+/// Tolerant `Option<String>` deserializer: accepts strings, numbers,
+/// booleans, and null. Niri monitor metadata is not strictly typed.
+fn opt_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserializer.deserialize_option(OptString)
 }
 
-impl OutputSettings {
-    pub fn from_output(info: &OutputInfo) -> Self {
-        Self {
-            enable: is_enabled(info),
-            mode_index: info.current_mode,
-            scale: info.logical.scale,
-            x: info.logical.x,
-            y: info.logical.y,
-            transform: Transform::from_ipc(&info.logical.transform).unwrap_or(Transform::Normal),
-        }
+struct OptString;
+
+impl<'de> serde::de::Visitor<'de> for OptString {
+    type Value = Option<String>;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a string, number, boolean, or null")
     }
-}
-
-/// An output counts as enabled when Niri reports a non-zero logical size.
-/// Niri reports `width: 0, height: 0` for `off` outputs.
-pub fn is_enabled(info: &OutputInfo) -> bool {
-    info.logical.width > 0 && info.logical.height > 0
-}
-
-/// Reject disabling `target` when it is the last enabled output.
-///
-/// Pure domain validation: no I/O, no TUI. Later reusable from CLI/live paths.
-///
-/// Rules:
-/// - enabling (or keeping enabled) is always allowed;
-/// - disabling an already-disabled or unknown output is a no-op, allowed;
-/// - disabling the sole enabled output is rejected.
-pub fn ensure_not_disabling_last_output(
-    outputs: &HashMap<String, OutputInfo>,
-    target: &str,
-    new_enabled: bool,
-) -> Result<()> {
-    if new_enabled {
-        return Ok(());
+    fn visit_none<E>(self) -> Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(None)
     }
-    let target_currently_enabled = outputs.get(target).is_some_and(is_enabled);
-    if !target_currently_enabled {
-        return Ok(());
+    fn visit_unit<E>(self) -> Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(None)
     }
-    let other_enabled = outputs
-        .iter()
-        .filter(|(name, _)| name.as_str() != target)
-        .filter(|(_, info)| is_enabled(info))
-        .count();
-    if other_enabled == 0 {
-        anyhow::bail!("refusing to disable \"{target}\": it is the last enabled output");
-    }
-    Ok(())
-}
-
-/// Niri output transform. Single source of truth.
-///
-/// Niri uses different serializations in different places, kept here as
-/// separate explicit conversions:
-///
-/// * JSON IPC (`niri msg --json outputs`, `logical.transform`) uses Smithay
-///   style, e.g. `"Normal"`, `"Flipped90"`.
-/// * The config file (`output "..." { transform "..." }`) and live commands
-///   (`niri msg output <out> transform <t>`) use lowercase hyphenated form,
-///   e.g. `"normal"`, `"flipped-90"`.
-///
-/// Keeping these conversions separate ensures neither spelling is
-/// accidentally written where the other is expected.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum Transform {
-    #[default]
-    Normal,
-    R90,
-    R180,
-    R270,
-    Flipped,
-    Flipped90,
-    Flipped180,
-    Flipped270,
-}
-
-impl Transform {
-    pub const ALL: [Transform; 8] = [
-        Transform::Normal,
-        Transform::R90,
-        Transform::R180,
-        Transform::R270,
-        Transform::Flipped,
-        Transform::Flipped90,
-        Transform::Flipped180,
-        Transform::Flipped270,
-    ];
-
-    /// Parse Niri JSON IPC representation (`logical.transform`).
-    pub fn from_ipc(s: &str) -> Result<Self> {
-        match s {
-            "Normal" => Ok(Transform::Normal),
-            "90" => Ok(Transform::R90),
-            "180" => Ok(Transform::R180),
-            "270" => Ok(Transform::R270),
-            "Flipped" => Ok(Transform::Flipped),
-            "Flipped90" => Ok(Transform::Flipped90),
-            "Flipped180" => Ok(Transform::Flipped180),
-            "Flipped270" => Ok(Transform::Flipped270),
-            other => anyhow::bail!("unknown Niri IPC transform: {other:?}"),
-        }
-    }
-
-    /// Serialize to Niri JSON IPC representation.
-    pub fn as_ipc_str(self) -> &'static str {
-        match self {
-            Transform::Normal => "Normal",
-            Transform::R90 => "90",
-            Transform::R180 => "180",
-            Transform::R270 => "270",
-            Transform::Flipped => "Flipped",
-            Transform::Flipped90 => "Flipped90",
-            Transform::Flipped180 => "Flipped180",
-            Transform::Flipped270 => "Flipped270",
-        }
-    }
-
-    /// Parse config-file representation (`transform "..."`).
-    pub fn from_config(s: &str) -> Result<Self> {
-        match s {
-            "normal" => Ok(Transform::Normal),
-            "90" => Ok(Transform::R90),
-            "180" => Ok(Transform::R180),
-            "270" => Ok(Transform::R270),
-            "flipped" => Ok(Transform::Flipped),
-            "flipped-90" => Ok(Transform::Flipped90),
-            "flipped-180" => Ok(Transform::Flipped180),
-            "flipped-270" => Ok(Transform::Flipped270),
-            other => anyhow::bail!("unknown Niri config transform: {other:?}"),
-        }
-    }
-
-    /// Serialize to config-file representation.
-    pub fn as_config_str(self) -> &'static str {
-        match self {
-            Transform::Normal => "normal",
-            Transform::R90 => "90",
-            Transform::R180 => "180",
-            Transform::R270 => "270",
-            Transform::Flipped => "flipped",
-            Transform::Flipped90 => "flipped-90",
-            Transform::Flipped180 => "flipped-180",
-            Transform::Flipped270 => "flipped-270",
-        }
-    }
-
-    /// Serialize to `niri msg output <out> transform <t>` representation.
-    /// Currently identical to the config representation, but kept as a
-    /// separate method so a future Niri divergence cannot silently break us.
-    pub fn as_live_str(self) -> &'static str {
-        self.as_config_str()
-    }
-
-    /// Human-readable label for the TUI.
-    pub fn display(self) -> &'static str {
-        match self {
-            Transform::Normal => "Normal",
-            Transform::R90 => "90°",
-            Transform::R180 => "180°",
-            Transform::R270 => "270°",
-            Transform::Flipped => "Flipped",
-            Transform::Flipped90 => "Flipped 90°",
-            Transform::Flipped180 => "Flipped 180°",
-            Transform::Flipped270 => "Flipped 270°",
-        }
+    fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(OptStringValue).map(Some)
     }
 }
 
-impl std::fmt::Display for Transform {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.display())
+struct OptStringValue;
+
+impl<'de> serde::de::Visitor<'de> for OptStringValue {
+    type Value = String;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a string, number, or boolean")
+    }
+    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(v.to_string())
+    }
+    fn visit_string<E>(self, v: String) -> Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(v)
+    }
+    fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(v.to_string())
+    }
+    fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(v.to_string())
+    }
+    fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(v.to_string())
     }
 }
 
@@ -237,139 +131,53 @@ impl std::fmt::Display for Transform {
 mod tests {
     use super::*;
 
-    fn info(name: &str, enabled: bool) -> OutputInfo {
-        OutputInfo {
-            name: name.to_string(),
-            modes: vec![],
-            current_mode: 0,
-            logical: LogicalInfo {
-                x: 0,
-                y: 0,
-                width: if enabled { 1920 } else { 0 },
-                height: if enabled { 1080 } else { 0 },
-                scale: 1.0,
-                transform: "Normal".to_string(),
-            },
+    #[test]
+    fn tolerant_string_parses_all_json_shapes() {
+        #[derive(Deserialize, Debug)]
+        struct Probe {
+            #[serde(deserialize_with = "opt_string")]
+            v: Option<String>,
         }
-    }
-
-    fn map(entries: &[(&str, bool)]) -> HashMap<String, OutputInfo> {
-        entries
-            .iter()
-            .map(|(n, e)| ((*n).to_string(), info(n, *e)))
-            .collect()
-    }
-
-    #[test]
-    fn ipc_roundtrips_cover_every_variant() {
-        let cases = [
-            (Transform::Normal, "Normal"),
-            (Transform::R90, "90"),
-            (Transform::R180, "180"),
-            (Transform::R270, "270"),
-            (Transform::Flipped, "Flipped"),
-            (Transform::Flipped90, "Flipped90"),
-            (Transform::Flipped180, "Flipped180"),
-            (Transform::Flipped270, "Flipped270"),
-        ];
-        assert_eq!(Transform::ALL.len(), cases.len());
-        for (t, s) in cases {
-            assert_eq!(t.as_ipc_str(), s);
-            assert_eq!(Transform::from_ipc(s).unwrap(), t);
-        }
+        let parse = |raw: &str| {
+            serde_json::from_str::<Probe>(&format!("{{\"v\": {raw}}}"))
+                .unwrap()
+                .v
+        };
+        assert_eq!(parse("\"abc\""), Some("abc".to_string()));
+        assert_eq!(parse("123"), Some("123".to_string()));
+        assert_eq!(parse("null"), None);
     }
 
     #[test]
-    fn config_spelling_uses_lowercase_hyphenated_forms() {
-        let cases = [
-            (Transform::Normal, "normal"),
-            (Transform::R90, "90"),
-            (Transform::R180, "180"),
-            (Transform::R270, "270"),
-            (Transform::Flipped, "flipped"),
-            (Transform::Flipped90, "flipped-90"),
-            (Transform::Flipped180, "flipped-180"),
-            (Transform::Flipped270, "flipped-270"),
-        ];
-        for (t, s) in cases {
-            assert_eq!(t.as_config_str(), s);
-            assert_eq!(t.as_live_str(), s);
-            assert_eq!(Transform::from_config(s).unwrap(), t);
-        }
+    fn niri_output_parses_real_session_json() {
+        let raw = r#"{
+            "name": "HDMI-A-1", "make": "HP Inc.", "model": "HP Z27n G2",
+            "serial": "6CM942133K",
+            "physical_size": [600, 340],
+            "modes": [{"width": 2560, "height": 1440, "refresh_rate": 59951, "is_preferred": true}],
+            "current_mode": 0,
+            "is_custom_mode": false,
+            "vrr_supported": false,
+            "vrr_enabled": false,
+            "logical": {"x": 1920, "y": 0, "width": 2560, "height": 1440, "scale": 1.0, "transform": "Normal"}
+        }"#;
+        let info: NiriOutput = serde_json::from_str(raw).unwrap();
+        assert!(info.modes[0].is_preferred);
+        assert_eq!(info.serial.as_deref(), Some("6CM942133K"));
+        assert_eq!(info.current_mode, Some(0));
+        assert!(info.logical.is_some());
     }
 
     #[test]
-    fn ipc_and_config_representations_stay_distinct() {
-        // The whole point of the enum: Smithay IPC casing must never leak
-        // into the config file.
-        assert_eq!(Transform::Flipped90.as_ipc_str(), "Flipped90");
-        assert_eq!(Transform::Flipped90.as_config_str(), "flipped-90");
-        assert!(Transform::from_config("Flipped90").is_err());
-        assert!(Transform::from_ipc("flipped-90").is_err());
-    }
-
-    #[test]
-    fn unknown_transforms_are_errors() {
-        assert!(Transform::from_ipc("sideways").is_err());
-        assert!(Transform::from_config("sideways").is_err());
-        assert!(Transform::from_ipc("").is_err());
-    }
-
-    #[test]
-    fn display_labels_are_unique_and_nonempty() {
-        use std::collections::HashSet;
-        let labels: HashSet<_> = Transform::ALL.iter().map(|t| t.display()).collect();
-        assert_eq!(labels.len(), Transform::ALL.len());
-        assert!(labels.iter().all(|l| !l.is_empty()));
-    }
-
-    #[test]
-    fn from_output_maps_ipc_transform_and_falls_back() {
-        let mut good = info("eDP-1", true);
-        good.logical.transform = "Flipped180".to_string();
-        assert_eq!(
-            OutputSettings::from_output(&good).transform,
-            Transform::Flipped180
-        );
-
-        let mut bad = info("eDP-1", true);
-        bad.logical.transform = "sideways".to_string();
-        assert_eq!(
-            OutputSettings::from_output(&bad).transform,
-            Transform::Normal
-        );
-    }
-
-    #[test]
-    fn disabling_sole_enabled_output_is_rejected() {
-        let outputs = map(&[("eDP-1", true)]);
-        let err = ensure_not_disabling_last_output(&outputs, "eDP-1", false).unwrap_err();
-        assert!(err.to_string().contains("last enabled output"));
-    }
-
-    #[test]
-    fn disabling_one_of_two_is_allowed() {
-        let outputs = map(&[("eDP-1", true), ("HDMI-A-1", true)]);
-        ensure_not_disabling_last_output(&outputs, "eDP-1", false).unwrap();
-    }
-
-    #[test]
-    fn enabling_is_always_allowed() {
-        let outputs = map(&[("eDP-1", true)]);
-        ensure_not_disabling_last_output(&outputs, "eDP-1", true).unwrap();
-        let disabled = map(&[("eDP-1", false)]);
-        ensure_not_disabling_last_output(&disabled, "eDP-1", true).unwrap();
-    }
-
-    #[test]
-    fn disabling_already_disabled_output_is_allowed() {
-        let outputs = map(&[("eDP-1", true), ("HDMI-A-1", false)]);
-        ensure_not_disabling_last_output(&outputs, "HDMI-A-1", false).unwrap();
-    }
-
-    #[test]
-    fn disabling_unknown_output_is_allowed() {
-        let outputs = map(&[("eDP-1", true)]);
-        ensure_not_disabling_last_output(&outputs, "DP-99", false).unwrap();
+    fn disabled_output_has_null_logical() {
+        let raw = r#"{
+            "name": "HDMI-A-1",
+            "modes": [{"width": 2560, "height": 1440, "refresh_rate": 59951, "is_preferred": true}],
+            "current_mode": null,
+            "logical": null
+        }"#;
+        let info: NiriOutput = serde_json::from_str(raw).unwrap();
+        assert!(info.logical.is_none());
+        assert!(info.current_mode.is_none());
     }
 }

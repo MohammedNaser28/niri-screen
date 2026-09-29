@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::io;
 use std::time::Duration;
 
@@ -13,9 +12,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, List, ListItem, ListState, Paragraph};
 use ratatui::Frame;
 
-use crate::config::NiriConfig;
-use crate::ipc;
-use crate::types::{ensure_not_disabling_last_output, OutputInfo, OutputSettings, Transform};
+use crate::core::Core;
+use crate::domain::{preview_rect, Output, OutputSettings, Position, Transform};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Focus {
@@ -50,102 +48,85 @@ struct DragState {
 }
 
 pub struct App {
-    pub outputs: HashMap<String, OutputInfo>,
-    pub output_names: Vec<String>,
-    pub selected_idx: usize,
-
-    pub settings: OutputSettings,
-    pub dirty: bool,
-
-    pub list_state: ListState,
-
+    core: Core,
+    list_state: ListState,
     focus: Focus,
     input_mode: InputMode,
     edit_buffer: String,
-
-    pub status_message: Option<String>,
-    pub status_is_error: bool,
     drag_state: Option<DragState>,
     layout_area: Rect,
     quit: bool,
 }
 
 impl App {
-    pub fn new() -> Result<Self> {
-        let outputs = ipc::fetch_outputs()?;
-        let output_names: Vec<String> = outputs.keys().cloned().collect();
-        let info = outputs.get(&output_names[0]).unwrap();
-        let settings = OutputSettings::from_output(info);
-
+    pub fn new(mut core: Core) -> Result<Self> {
+        if core.outputs().is_empty() {
+            anyhow::bail!("niri reported no outputs");
+        }
+        if core.selected().is_none() {
+            core.select_index(0);
+        }
         let mut list_state = ListState::default();
-        list_state.select(Some(0));
+        list_state.select(core.selected_index());
 
         Ok(Self {
-            outputs,
-            output_names,
-            selected_idx: 0,
-            settings,
-            dirty: false,
+            core,
             list_state,
             focus: Focus::Outputs,
             input_mode: InputMode::None,
             edit_buffer: String::new(),
-            status_message: None,
-            status_is_error: false,
             drag_state: None,
             layout_area: Rect::new(0, 0, 0, 0),
             quit: false,
         })
     }
 
+    fn current_output_name(&self) -> &str {
+        self.core.selected_name().unwrap_or("?")
+    }
+
+    fn selected_idx(&self) -> usize {
+        self.core.selected_index().unwrap_or(0)
+    }
+
+    fn current_output(&self) -> Option<&Output> {
+        self.core.selected()
+    }
+
+    fn settings(&self) -> Option<&OutputSettings> {
+        self.core.draft()
+    }
+
     pub fn select_output(&mut self, idx: usize) {
-        self.selected_idx = idx;
-        self.list_state.select(Some(idx));
-        if let Some(name) = self.output_names.get(idx) {
-            if let Some(info) = self.outputs.get(name) {
-                self.settings = OutputSettings::from_output(info);
-                self.dirty = false;
-            }
-        }
+        self.core.select_index(idx);
+        self.list_state.select(self.core.selected_index());
     }
 
-    pub fn current_output_name(&self) -> &str {
-        self.output_names
-            .get(self.selected_idx)
-            .map(|s| s.as_str())
-            .unwrap_or("?")
-    }
-
-    pub fn current_output_info(&self) -> Option<&OutputInfo> {
-        self.outputs.get(self.current_output_name())
+    fn layout_rects(&self) -> Vec<(String, i32, i32, i32, i32)> {
+        let selected = self.core.selected_name().map(str::to_string);
+        self.core
+            .outputs()
+            .iter()
+            .filter_map(|output| {
+                let draft = if selected.as_deref() == Some(output.name.as_str()) {
+                    self.core.draft()
+                } else {
+                    None
+                };
+                let (Position { x, y }, size) = preview_rect(output, draft)?;
+                Some((
+                    output.name.as_str().to_string(),
+                    x,
+                    y,
+                    size.width as i32,
+                    size.height as i32,
+                ))
+            })
+            .collect()
     }
 
     pub fn save(&mut self) -> Result<()> {
-        let name = self.current_output_name().to_string();
-        let settings = self.settings.clone();
-
-        ensure_not_disabling_last_output(&self.outputs, &name, settings.enable)?;
-
-        let mode_string = if settings.enable {
-            self.current_output_info()
-                .and_then(|info| info.modes.get(settings.mode_index))
-                .map(|m| m.mode_string())
-        } else {
-            None
-        };
-
-        let config = NiriConfig::new();
-        config.apply_output(
-            &name,
-            mode_string.as_deref(),
-            settings.scale,
-            settings.x,
-            settings.y,
-            settings.transform,
-            settings.enable,
-        )?;
-        ipc::reload_config()?;
-        self.dirty = false;
+        self.core.persist_selected()?;
         Ok(())
     }
 
@@ -197,120 +178,163 @@ impl App {
             }
             KeyCode::Up | KeyCode::Char('k') => match self.focus {
                 Focus::Outputs => {
-                    let idx = self.selected_idx.saturating_sub(1);
+                    let idx = self.selected_idx().saturating_sub(1);
                     self.select_output(idx);
                 }
                 Focus::Layout => {
-                    self.settings.y -= 1;
-                    self.dirty = true;
+                    if let Some(d) = self.core.draft_mut() {
+                        d.position.y -= 1;
+                        self.core.mark_dirty();
+                    }
                 }
-                Focus::Mode if self.settings.enable && self.settings.mode_index > 0 => {
-                    self.settings.mode_index -= 1;
-                    self.dirty = true;
+                Focus::Mode => {
+                    if let (Some(output), Some(draft)) = (self.core.selected(), self.core.draft()) {
+                        if draft.enabled {
+                            let idx = draft.mode_index(output);
+                            if idx > 0 {
+                                let mode = output.modes.get(idx - 1).copied();
+                                if let Some(d) = self.core.draft_mut() {
+                                    d.mode = mode;
+                                    self.core.mark_dirty();
+                                }
+                            }
+                        }
+                    }
                 }
                 Focus::Transform => {
-                    let idx = Transform::ALL
-                        .iter()
-                        .position(|t| *t == self.settings.transform)
-                        .unwrap_or(0);
-                    if idx > 0 {
-                        self.settings.transform = Transform::ALL[idx - 1];
-                        self.dirty = true;
+                    let current = self.settings().map(|s| s.transform);
+                    if let Some(t) = current {
+                        let idx = Transform::ALL.iter().position(|x| *x == t).unwrap_or(0);
+                        if idx > 0 {
+                            if let Some(d) = self.core.draft_mut() {
+                                d.transform = Transform::ALL[idx - 1];
+                                self.core.mark_dirty();
+                            }
+                        }
                     }
                 }
                 Focus::Scale => {
-                    self.settings.scale = (self.settings.scale * 10.0 - 1.0).max(0.5) / 10.0;
-                    self.dirty = true;
+                    if let Some(d) = self.core.draft_mut() {
+                        d.scale.0 = (d.scale.0 * 10.0 - 1.0).max(0.5) / 10.0;
+                        self.core.mark_dirty();
+                    }
                 }
                 Focus::X => {
-                    self.settings.x -= 1;
-                    self.dirty = true;
+                    if let Some(d) = self.core.draft_mut() {
+                        d.position.x -= 1;
+                        self.core.mark_dirty();
+                    }
                 }
                 Focus::Y => {
-                    self.settings.y -= 1;
-                    self.dirty = true;
+                    if let Some(d) = self.core.draft_mut() {
+                        d.position.y -= 1;
+                        self.core.mark_dirty();
+                    }
                 }
                 _ => {}
             },
             KeyCode::Down | KeyCode::Char('j') => match self.focus {
                 Focus::Outputs => {
-                    let idx = self
-                        .selected_idx
-                        .saturating_add(1)
-                        .min(self.output_names.len().saturating_sub(1));
+                    let max = self.core.outputs().len().saturating_sub(1);
+                    let idx = self.selected_idx().saturating_add(1).min(max);
                     self.select_output(idx);
                 }
                 Focus::Layout => {
-                    self.settings.y += 1;
-                    self.dirty = true;
+                    if let Some(d) = self.core.draft_mut() {
+                        d.position.y += 1;
+                        self.core.mark_dirty();
+                    }
                 }
-                Focus::Mode if self.settings.enable => {
-                    let max = self
-                        .current_output_info()
-                        .map(|i| i.modes.len().saturating_sub(1))
-                        .unwrap_or(0);
-                    if self.settings.mode_index < max {
-                        self.settings.mode_index += 1;
-                        self.dirty = true;
+                Focus::Mode => {
+                    if let (Some(output), Some(draft)) = (self.core.selected(), self.core.draft()) {
+                        if draft.enabled {
+                            let idx = draft.mode_index(output);
+                            let max = output.modes.len().saturating_sub(1);
+                            if idx < max {
+                                let mode = output.modes.get(idx + 1).copied();
+                                if let Some(d) = self.core.draft_mut() {
+                                    d.mode = mode;
+                                    self.core.mark_dirty();
+                                }
+                            }
+                        }
                     }
                 }
                 Focus::Transform => {
-                    let idx = Transform::ALL
-                        .iter()
-                        .position(|t| *t == self.settings.transform)
-                        .unwrap_or(0);
-                    if idx + 1 < Transform::ALL.len() {
-                        self.settings.transform = Transform::ALL[idx + 1];
-                        self.dirty = true;
+                    let current = self.settings().map(|s| s.transform);
+                    if let Some(t) = current {
+                        let idx = Transform::ALL.iter().position(|x| *x == t).unwrap_or(0);
+                        if idx + 1 < Transform::ALL.len() {
+                            if let Some(d) = self.core.draft_mut() {
+                                d.transform = Transform::ALL[idx + 1];
+                                self.core.mark_dirty();
+                            }
+                        }
                     }
                 }
                 Focus::Scale => {
-                    self.settings.scale = (self.settings.scale * 10.0 + 1.0).min(5.0) / 10.0;
-                    self.dirty = true;
+                    if let Some(d) = self.core.draft_mut() {
+                        d.scale.0 = (d.scale.0 * 10.0 + 1.0).min(5.0) / 10.0;
+                        self.core.mark_dirty();
+                    }
                 }
                 Focus::X => {
-                    self.settings.x += 1;
-                    self.dirty = true;
+                    if let Some(d) = self.core.draft_mut() {
+                        d.position.x += 1;
+                        self.core.mark_dirty();
+                    }
                 }
                 Focus::Y => {
-                    self.settings.y += 1;
-                    self.dirty = true;
+                    if let Some(d) = self.core.draft_mut() {
+                        d.position.y += 1;
+                        self.core.mark_dirty();
+                    }
                 }
                 _ => {}
             },
             KeyCode::Left | KeyCode::Char('h') if self.focus == Focus::Layout => {
-                self.settings.x -= 1;
-                self.dirty = true;
+                if let Some(d) = self.core.draft_mut() {
+                    d.position.x -= 1;
+                    self.core.mark_dirty();
+                }
             }
             KeyCode::Right | KeyCode::Char('l') if self.focus == Focus::Layout => {
-                self.settings.x += 1;
-                self.dirty = true;
+                if let Some(d) = self.core.draft_mut() {
+                    d.position.x += 1;
+                    self.core.mark_dirty();
+                }
             }
             KeyCode::Enter => match self.focus {
                 Focus::Enable => {
-                    self.settings.enable = !self.settings.enable;
-                    self.dirty = true;
+                    if let Some(d) = self.core.draft_mut() {
+                        d.enabled = !d.enabled;
+                        self.core.mark_dirty();
+                    }
                 }
                 Focus::Scale => {
-                    self.edit_buffer = format!("{:.2}", self.settings.scale);
-                    self.input_mode = InputMode::EditingScale;
+                    if let Some(s) = self.settings() {
+                        self.edit_buffer = format!("{:.2}", s.scale.0);
+                        self.input_mode = InputMode::EditingScale;
+                    }
                 }
                 Focus::X => {
-                    self.edit_buffer = self.settings.x.to_string();
-                    self.input_mode = InputMode::EditingX;
+                    if let Some(s) = self.settings() {
+                        self.edit_buffer = s.position.x.to_string();
+                        self.input_mode = InputMode::EditingX;
+                    }
                 }
                 Focus::Y => {
-                    self.edit_buffer = self.settings.y.to_string();
-                    self.input_mode = InputMode::EditingY;
+                    if let Some(s) = self.settings() {
+                        self.edit_buffer = s.position.y.to_string();
+                        self.input_mode = InputMode::EditingY;
+                    }
                 }
                 Focus::Apply => match self.save() {
                     Ok(()) => {
-                        self.status_message = Some("Settings saved and applied".to_string());
-                        self.status_is_error = false;
+                        self.core.set_status("Settings saved and applied", false);
                     }
                     Err(e) => {
-                        self.status_message = Some(format!("Error: {e}"));
-                        self.status_is_error = true;
+                        self.core.set_status(format!("Error: {e}"), true);
                     }
                 },
                 _ => {}
@@ -318,12 +342,10 @@ impl App {
             KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 match self.save() {
                     Ok(()) => {
-                        self.status_message = Some("Settings saved and applied".to_string());
-                        self.status_is_error = false;
+                        self.core.set_status("Settings saved and applied", false);
                     }
                     Err(e) => {
-                        self.status_message = Some(format!("Error: {e}"));
-                        self.status_is_error = true;
+                        self.core.set_status(format!("Error: {e}"), true);
                     }
                 }
             }
@@ -340,20 +362,26 @@ impl App {
                 match self.input_mode {
                     InputMode::EditingScale => {
                         if let Ok(v) = val.parse::<f64>() {
-                            self.settings.scale = v.clamp(0.25, 5.0);
-                            self.dirty = true;
+                            if let Some(d) = self.core.draft_mut() {
+                                d.scale.0 = v.clamp(0.25, 5.0);
+                                self.core.mark_dirty();
+                            }
                         }
                     }
                     InputMode::EditingX => {
                         if let Ok(v) = val.parse::<i32>() {
-                            self.settings.x = v;
-                            self.dirty = true;
+                            if let Some(d) = self.core.draft_mut() {
+                                d.position.x = v;
+                                self.core.mark_dirty();
+                            }
                         }
                     }
                     InputMode::EditingY => {
                         if let Ok(v) = val.parse::<i32>() {
-                            self.settings.y = v;
-                            self.dirty = true;
+                            if let Some(d) = self.core.draft_mut() {
+                                d.position.y = v;
+                                self.core.mark_dirty();
+                            }
                         }
                     }
                     _ => {}
@@ -396,33 +424,7 @@ impl App {
                     return Ok(());
                 }
 
-                let rects: Vec<(&str, i32, i32, i32, i32)> = self
-                    .output_names
-                    .iter()
-                    .filter_map(|name| {
-                        let info = self.outputs.get(name)?;
-                        let (x, y, w, h) = if *name == self.current_output_name() {
-                            (
-                                self.settings.x,
-                                self.settings.y,
-                                info.logical.width,
-                                info.logical.height,
-                            )
-                        } else {
-                            (
-                                info.logical.x,
-                                info.logical.y,
-                                info.logical.width,
-                                info.logical.height,
-                            )
-                        };
-                        if w > 0 && h > 0 {
-                            Some((name.as_str(), x, y, w, h))
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
+                let rects = self.layout_rects();
 
                 if rects.is_empty() {
                     return Ok(());
@@ -441,7 +443,7 @@ impl App {
                 let oy = inner.y as f64;
 
                 let mut clicked: Option<usize> = None;
-                for (i, &(_name, x, y, w, h)) in rects.iter().enumerate() {
+                for (i, &(_, x, y, w, h)) in rects.iter().enumerate() {
                     let sx = ox + (x as f64 - min_x as f64) * scale;
                     let sy = oy + (y as f64 - min_y as f64) * scale;
                     let sw = (w as f64 * scale).max(3.0);
@@ -455,20 +457,26 @@ impl App {
                 }
 
                 if let Some(idx) = clicked {
-                    let name = rects[idx].0.to_string();
+                    let name = rects[idx].0.clone();
 
-                    let pos_idx = self.output_names.iter().position(|n| n == &name);
-                    if let Some(pi) = pos_idx {
-                        if pi != self.selected_idx {
+                    if let Some(pi) = self
+                        .core
+                        .outputs()
+                        .iter()
+                        .position(|o| o.name.as_str() == name)
+                    {
+                        if pi != self.selected_idx() {
                             self.select_output(pi);
                             self.focus = Focus::Layout;
                         }
                     }
 
                     let settings = if name == self.current_output_name() {
-                        (self.settings.x, self.settings.y)
-                    } else if let Some(info) = self.outputs.get(&name) {
-                        (info.logical.x, info.logical.y)
+                        self.settings()
+                            .map(|s| (s.position.x, s.position.y))
+                            .unwrap_or((0, 0))
+                    } else if let Some(output) = self.core.get(&name) {
+                        (output.position.x, output.position.y)
                     } else {
                         return Ok(());
                     };
@@ -500,9 +508,11 @@ impl App {
                 let dc = (event.column as f64 - drag.mouse_col as f64) / drag.scale;
                 let dr = (event.row as f64 - drag.mouse_row as f64) / drag.scale;
 
-                self.settings.x = drag.orig_x + dc.round() as i32;
-                self.settings.y = drag.orig_y + dr.round() as i32;
-                self.dirty = true;
+                if let Some(d) = self.core.draft_mut() {
+                    d.position.x = drag.orig_x + dc.round() as i32;
+                    d.position.y = drag.orig_y + dr.round() as i32;
+                    self.core.mark_dirty();
+                }
 
                 self.drag_state = Some(drag);
             }
@@ -630,12 +640,12 @@ impl App {
 
     fn draw_outputs_panel(&self, f: &mut Frame, area: Rect) {
         let items: Vec<ListItem> = self
-            .output_names
+            .core
+            .outputs()
             .iter()
-            .map(|name| {
-                let info = self.outputs.get(name).unwrap();
-                let active = info.logical.width > 0;
-                let label = if active {
+            .map(|output| {
+                let name = output.name.as_str();
+                let label = if output.enabled {
                     format!(" ● {name}")
                 } else {
                     format!(" ○ {name}")
@@ -690,29 +700,7 @@ impl App {
             return;
         }
 
-        let mut rects: Vec<(&str, i32, i32, i32, i32)> = Vec::new();
-        for name in &self.output_names {
-            if let Some(info) = self.outputs.get(name) {
-                let (x, y, w, h) = if *name == self.current_output_name() {
-                    (
-                        self.settings.x,
-                        self.settings.y,
-                        info.logical.width,
-                        info.logical.height,
-                    )
-                } else {
-                    (
-                        info.logical.x,
-                        info.logical.y,
-                        info.logical.width,
-                        info.logical.height,
-                    )
-                };
-                if w > 0 && h > 0 {
-                    rects.push((name.as_str(), x, y, w, h));
-                }
-            }
-        }
+        let rects = self.layout_rects();
 
         if rects.is_empty() {
             f.render_widget(
@@ -741,13 +729,17 @@ impl App {
         let oy = inner.top() as f64;
 
         let buf = f.buffer_mut();
-        for &(name, x, y, w, h) in &rects {
+        for (name, x, y, w, h) in &rects {
+            let x = *x;
+            let y = *y;
+            let w = *w;
+            let h = *h;
             let sx = ox + (x as f64 - min_x as f64) * scale;
             let sy = oy + (y as f64 - min_y as f64) * scale;
             let sw = (w as f64 * scale).max(3.0);
             let sh = (h as f64 * scale).max(2.0);
 
-            let selected = name == self.current_output_name();
+            let selected = name.as_str() == self.current_output_name();
             let fg = if selected { Color::Cyan } else { Color::White };
             let bg = if selected {
                 Color::DarkGray
@@ -864,8 +856,13 @@ impl App {
             }
         };
 
+        let settings = match self.settings() {
+            Some(s) => s,
+            None => return,
+        };
+
         // Enable
-        let enable_val = if self.settings.enable {
+        let enable_val = if settings.enabled {
             "✓ Yes"
         } else {
             "✗ No"
@@ -881,10 +878,10 @@ impl App {
         y += 1;
 
         // Mode
-        let mode_label = self
-            .current_output_info()
-            .and_then(|i| i.modes.get(self.settings.mode_index))
-            .map(|m| m.label())
+        let mode_label = settings
+            .mode
+            .or_else(|| self.current_output().and_then(|o| o.current))
+            .map(|m| m.display_label())
             .unwrap_or_else(|| "N/A".to_string());
         f.render_widget(
             Paragraph::new(Line::from(vec![
@@ -899,7 +896,7 @@ impl App {
         // Scale
         let scale_text = match self.input_mode {
             InputMode::EditingScale => format!("{}_", self.edit_buffer),
-            _ => format!("{:.2}", self.settings.scale),
+            _ => format!("{:.2}", settings.scale.0),
         };
         f.render_widget(
             Paragraph::new(Line::from(vec![
@@ -914,7 +911,7 @@ impl App {
         // Position X
         let x_text = match self.input_mode {
             InputMode::EditingX => format!("{}_", self.edit_buffer),
-            _ => self.settings.x.to_string(),
+            _ => settings.position.x.to_string(),
         };
         f.render_widget(
             Paragraph::new(Line::from(vec![
@@ -929,7 +926,7 @@ impl App {
         // Position Y
         let y_text = match self.input_mode {
             InputMode::EditingY => format!("{}_", self.edit_buffer),
-            _ => self.settings.y.to_string(),
+            _ => settings.position.y.to_string(),
         };
         f.render_widget(
             Paragraph::new(Line::from(vec![
@@ -945,7 +942,7 @@ impl App {
         f.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::styled(" Transform:", highlight(Focus::Transform)),
-                Span::raw(format!(" {}", self.settings.transform)),
+                Span::raw(format!(" {}", settings.transform)),
             ]))
             .style(highlight(Focus::Transform)),
             chunks[y],
@@ -955,7 +952,7 @@ impl App {
         // Apply button
         let apply_bg = if self.focus == Focus::Apply {
             Color::Cyan
-        } else if self.dirty {
+        } else if self.core.is_dirty() {
             Color::Yellow
         } else {
             Color::DarkGray
@@ -984,14 +981,10 @@ impl App {
         y += 1;
 
         // Status message
-        if let Some(msg) = &self.status_message {
-            let color = if self.status_is_error {
-                Color::Red
-            } else {
-                Color::Green
-            };
+        if let Some((msg, is_error)) = self.core.status() {
+            let color = if is_error { Color::Red } else { Color::Green };
             f.render_widget(
-                Paragraph::new(msg.as_str()).style(Style::default().fg(color)),
+                Paragraph::new(msg).style(Style::default().fg(color)),
                 chunks[y],
             );
         }
