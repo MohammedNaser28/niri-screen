@@ -4,15 +4,29 @@
 //! (persistence), and the observed [`AppState`]. Frontends (TUI now, CLI
 //! later) drive it; they never touch commands or files directly.
 //!
-//! The persist path resolves a [`OutputUpdate`] patch against observed state,
-//! runs reusable domain validation, writes through the config backend, and
-//! asks Niri to reload. It performs no runtime/live changes (a later phase).
+//! [`ApplyMode`] selects Live (`niri msg output`), Persistent (ConfigStore +
+//! reload), or LiveAndPersistent (live first, then persist + reload).
 
 use anyhow::{Context, Result};
 
 use crate::config::{ConfigBackend, ConfigChange, ConfigStore, ConfigUpdate};
 use crate::domain::{validate_update, Output, OutputSettings, OutputUpdate};
-use crate::niri::{NiriBackend, RealNiriBackend};
+use crate::niri::{apply_output_update, NiriBackend, RealNiriBackend};
+
+/// How an [`OutputUpdate`] should be applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApplyMode {
+    /// Runtime only: `niri msg output ...`. Does not modify config files.
+    Live,
+    /// Write config.kdl then `load-config-file`. No live `output` commands.
+    Persistent,
+    /// Live mutations first, then persist + reload.
+    ///
+    /// If persist fails after live succeeded, runtime is changed and config
+    /// is not; that is reported explicitly. Reload after a successful write
+    /// forgets temporary live overrides in favor of the file (Niri behavior).
+    LiveAndPersistent,
+}
 
 /// Application state shared by frontends. Widget types (`Frame`, `Rect`,
 /// `ListState`, key/mouse events) stay in the TUI.
@@ -58,13 +72,22 @@ impl Core {
         )
     }
 
-    /// Re-fetch outputs and focus from the backend.
-    ///
-    /// Selection is preserved when the previously selected output is still
-    /// present; otherwise the first output is selected. Draft state is reset
-    /// from observed values.
+    /// Re-fetch outputs and focus. Draft is reset from observed state.
     pub fn refresh(&mut self) -> Result<()> {
+        self.refresh_inner(false)
+    }
+
+    /// Re-fetch outputs and focus, keeping the current draft so dirty can be
+    /// recomputed against actual Niri state.
+    fn refresh_keep_draft(&mut self) -> Result<()> {
+        self.refresh_inner(true)
+    }
+
+    fn refresh_inner(&mut self, keep_draft: bool) -> Result<()> {
         let keep = self.state.selected.clone();
+        let keep_draft_val = keep_draft.then(|| self.state.draft.clone()).flatten();
+        let status = self.state.status.clone();
+        let status_is_error = self.state.status_is_error;
         let outputs = self
             .backend
             .outputs()
@@ -74,22 +97,33 @@ impl Core {
             .focused_output()
             .context("failed to fetch focused output")?;
         let selected = keep
+            .clone()
             .filter(|n| outputs.iter().any(|o| o.name.as_str() == n))
             .or_else(|| outputs.first().map(|o| o.name.as_str().to_string()));
-        let draft = selected.as_ref().and_then(|n| {
-            outputs
+        let draft = match (&selected, keep_draft_val) {
+            (Some(name), Some(draft)) if keep.as_deref() == Some(name.as_str()) => Some(draft),
+            (Some(name), _) => outputs
                 .iter()
-                .find(|o| o.name.as_str() == n)
-                .map(OutputSettings::from_observed)
-        });
+                .find(|o| o.name.as_str() == name)
+                .map(OutputSettings::from_observed),
+            _ => None,
+        };
+        let dirty = match (&selected, &draft) {
+            (Some(name), Some(draft)) => outputs
+                .iter()
+                .find(|o| o.name.as_str() == name)
+                .map(|o| draft != &OutputSettings::from_observed(o))
+                .unwrap_or(false),
+            _ => false,
+        };
         self.state = AppState {
             outputs,
             focused,
             selected,
             draft,
-            dirty: false,
-            status: None,
-            status_is_error: false,
+            dirty,
+            status,
+            status_is_error,
         };
         Ok(())
     }
@@ -176,7 +210,35 @@ impl Core {
         &self.store
     }
 
-    /// Persist the current draft for the selected output.
+    /// Apply the selected draft using `mode`. Live uses a sparse diff;
+    /// persistent writes the full editor state.
+    pub fn apply_selected(&mut self, mode: ApplyMode) -> Result<()> {
+        let name = self.state.selected.clone().context("no output selected")?;
+        let current = self
+            .get(&name)
+            .cloned()
+            .with_context(|| format!("unknown output \"{name}\""))?;
+        let draft = self
+            .state
+            .draft
+            .clone()
+            .context("no pending output settings")?;
+        match mode {
+            ApplyMode::Live => {
+                let patch = draft.diff_from_observed(&current);
+                self.apply(&name, &patch, ApplyMode::Live)
+            }
+            ApplyMode::Persistent => self.apply(&name, &draft.to_update(), ApplyMode::Persistent),
+            ApplyMode::LiveAndPersistent => {
+                let live = draft.diff_from_observed(&current);
+                let persist = draft.to_update();
+                self.apply_live_and_persistent(&name, &live, &persist)
+            }
+        }
+    }
+
+    /// Persist the current draft (config + reload). Kept for callers that
+    /// want the Phase-3 path; the TUI uses [`Self::apply_selected`].
     pub fn persist_selected(&mut self) -> Result<ConfigChange> {
         let name = self.state.selected.clone().context("no output selected")?;
         let patch = self
@@ -186,8 +248,68 @@ impl Core {
             .context("no pending output settings")?
             .to_update();
         let change = self.persist(&name, &patch)?;
+        let _ = self.refresh_keep_draft();
         self.state.dirty = false;
         Ok(change)
+    }
+
+    /// Apply `update` to `name` as live, persistent, or both.
+    ///
+    /// Intended as the Phase-6 CLI entry point (`set ...`) as well as the TUI.
+    pub fn apply(&mut self, name: &str, update: &OutputUpdate, mode: ApplyMode) -> Result<()> {
+        match mode {
+            ApplyMode::Live => self.apply_live(name, update),
+            ApplyMode::Persistent => {
+                self.persist(name, update)?;
+                self.refresh_keep_draft()?;
+                self.state.dirty = false;
+                Ok(())
+            }
+            ApplyMode::LiveAndPersistent => self.apply_live_and_persistent(name, update, update),
+        }
+    }
+
+    fn apply_live(&mut self, name: &str, update: &OutputUpdate) -> Result<()> {
+        validate_update(&self.state.outputs, name, update)?;
+        match apply_output_update(&*self.backend, name, update) {
+            Ok(_) => {
+                self.refresh_keep_draft()
+                    .context("live update applied; failed to refresh runtime state")?;
+                Ok(())
+            }
+            Err(e) => {
+                let _ = self.refresh_keep_draft();
+                Err(e.into())
+            }
+        }
+    }
+
+    fn apply_live_and_persistent(
+        &mut self,
+        name: &str,
+        live: &OutputUpdate,
+        persist: &OutputUpdate,
+    ) -> Result<()> {
+        validate_update(&self.state.outputs, name, persist)?;
+        if let Err(e) = apply_output_update(&*self.backend, name, live) {
+            let _ = self.refresh_keep_draft();
+            return Err(e.into());
+        }
+        match self.persist(name, persist) {
+            Ok(_) => {
+                if let Err(e) = self.refresh_keep_draft() {
+                    return Err(e).context(
+                        "live and persistent updates applied; failed to refresh runtime state",
+                    );
+                }
+                self.state.dirty = false;
+                Ok(())
+            }
+            Err(e) => {
+                let _ = self.refresh_keep_draft();
+                Err(e).context("runtime was updated; configuration was not saved")
+            }
+        }
     }
 
     /// Persist a patch for `name`: validate, resolve against observed state,
@@ -220,7 +342,13 @@ impl Core {
             }
         };
         let change = ConfigBackend::update_output(&self.store, name, &update)?;
-        self.backend.reload_config()?;
+        self.backend.reload_config().with_context(|| {
+            format!(
+                "configuration written to {}:{}, reload failed",
+                change.file.display(),
+                change.line
+            )
+        })?;
         Ok(change)
     }
 }
@@ -410,5 +538,166 @@ mod tests {
         core.refresh().unwrap();
         assert_eq!(core.focused(), None);
         assert_eq!(core.selected_name(), Some("eDP-1"));
+    }
+
+    fn live_patch() -> OutputUpdate {
+        OutputUpdate {
+            scale: Some(Scale(1.25)),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn live_apply_records_ops_refreshes_and_clears_dirty() {
+        let backend = MockNiriBackend::new(vec![test_output("eDP-1", true, 0)]);
+        let probe = backend.clone();
+        let (_dir, store) = fixture_store("live-ok", "simple");
+        let mut core = Core::load(Box::new(backend), store).unwrap();
+        core.draft_mut().unwrap().scale = Scale(1.25);
+        core.mark_dirty();
+        core.apply_selected(ApplyMode::Live).unwrap();
+        assert!(!core.is_dirty());
+        assert_eq!(core.get("eDP-1").unwrap().scale, Scale(1.25));
+        assert_eq!(
+            probe.calls(),
+            vec![crate::niri::RuntimeCall::SetScale {
+                output: "eDP-1".into(),
+                scale: Scale(1.25)
+            }]
+        );
+        assert_eq!(probe.reload_count(), 0);
+    }
+
+    #[test]
+    fn live_validation_failure_does_not_call_backend() {
+        let backend = MockNiriBackend::new(vec![test_output("eDP-1", true, 0)]);
+        let probe = backend.clone();
+        let (_dir, store) = fixture_store("live-val", "simple");
+        let mut core = Core::load(Box::new(backend), store).unwrap();
+        let err = core
+            .apply(
+                "eDP-1",
+                &OutputUpdate {
+                    scale: Some(Scale(99.0)),
+                    ..Default::default()
+                },
+                ApplyMode::Live,
+            )
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("invalid scale"));
+        assert!(probe.calls().is_empty());
+    }
+
+    #[test]
+    fn live_backend_failure_refreshes_and_reports_partial() {
+        let backend = MockNiriBackend::new(vec![test_output("eDP-1", true, 0)])
+            .fail_on(crate::niri::RuntimeOp::Scale);
+        let (_dir, store) = fixture_store("live-fail", "simple");
+        let mut core = Core::load(Box::new(backend), store).unwrap();
+        let err = core
+            .apply("eDP-1", &live_patch(), ApplyMode::Live)
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("Failed to apply"), "got: {msg}");
+        assert!(
+            msg.contains("The runtime state was refreshed"),
+            "got: {msg}"
+        );
+        assert_eq!(core.get("eDP-1").unwrap().scale, Scale(1.0));
+    }
+
+    #[test]
+    fn persistent_apply_writes_config_reloads_and_clears_dirty() {
+        let backend = MockNiriBackend::new(vec![test_output("eDP-1", true, 0)]);
+        let probe = backend.clone();
+        let (dir, store) = fixture_store("persist-mode", "simple");
+        let mut core = Core::load(Box::new(backend), store).unwrap();
+        core.draft_mut().unwrap().scale = Scale(1.25);
+        core.mark_dirty();
+        core.apply_selected(ApplyMode::Persistent).unwrap();
+        assert!(!core.is_dirty());
+        let text = std::fs::read_to_string(dir.join("config.kdl")).unwrap();
+        assert!(text.contains("scale 1.25"), "{text}");
+        assert_eq!(probe.reload_count(), 1);
+        assert!(!probe
+            .calls()
+            .iter()
+            .any(|c| matches!(c, crate::niri::RuntimeCall::SetScale { .. })));
+    }
+
+    #[test]
+    fn persistent_reload_failure_reports_config_written() {
+        let backend = MockNiriBackend::new(vec![test_output("eDP-1", true, 0)]).fail_reload();
+        let (dir, store) = fixture_store("reload-fail", "simple");
+        let mut core = Core::load(Box::new(backend), store).unwrap();
+        let err = core
+            .apply("eDP-1", &live_patch(), ApplyMode::Persistent)
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("configuration written"), "got: {msg}");
+        assert!(msg.contains("reload failed"), "got: {msg}");
+        let text = std::fs::read_to_string(dir.join("config.kdl")).unwrap();
+        assert!(text.contains("scale 1.25"), "{text}");
+    }
+
+    #[test]
+    fn both_live_then_persist_records_and_saves() {
+        let backend = MockNiriBackend::new(vec![test_output("eDP-1", true, 0)]);
+        let probe = backend.clone();
+        let (dir, store) = fixture_store("both-ok", "simple");
+        let mut core = Core::load(Box::new(backend), store).unwrap();
+        core.draft_mut().unwrap().scale = Scale(1.25);
+        core.mark_dirty();
+        core.apply_selected(ApplyMode::LiveAndPersistent).unwrap();
+        assert!(!core.is_dirty());
+        assert_eq!(core.get("eDP-1").unwrap().scale, Scale(1.25));
+        assert!(std::fs::read_to_string(dir.join("config.kdl"))
+            .unwrap()
+            .contains("scale 1.25"));
+        assert!(probe
+            .calls()
+            .iter()
+            .any(|c| matches!(c, crate::niri::RuntimeCall::SetScale { .. })));
+        assert_eq!(probe.reload_count(), 1);
+    }
+
+    #[test]
+    fn both_persist_failure_after_live_is_explicit() {
+        let backend = MockNiriBackend::new(vec![test_output("eDP-1", true, 0)]);
+        let probe = backend.clone();
+        let dest = std::env::temp_dir().join(format!(
+            "ndm-core-noconfig-{}-{}",
+            std::process::id(),
+            "both-cfg"
+        ));
+        std::fs::create_dir_all(&dest).unwrap();
+        let path = dest.join("config.kdl");
+        std::fs::write(&path, "input {}\n").unwrap();
+        let mut core = Core::load(Box::new(backend), ConfigStore::new(path)).unwrap();
+        core.draft_mut().unwrap().scale = Scale(1.25);
+        let err = core
+            .apply_selected(ApplyMode::LiveAndPersistent)
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("runtime was updated"), "got: {msg}");
+        assert!(msg.contains("configuration was not saved"), "got: {msg}");
+        assert_eq!(probe.reload_count(), 0);
+        assert_eq!(core.get("eDP-1").unwrap().scale, Scale(1.25));
+    }
+
+    #[test]
+    fn live_refresh_failure_after_success_is_reported() {
+        let backend =
+            MockNiriBackend::new(vec![test_output("eDP-1", true, 0)]).fail_outputs_on_call(2);
+        let (_dir, store) = fixture_store("live-refresh", "simple");
+        let mut core = Core::load(Box::new(backend), store).unwrap();
+        let err = core
+            .apply("eDP-1", &live_patch(), ApplyMode::Live)
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("live update applied") || msg.contains("failed to refresh"),
+            "got: {msg}"
+        );
     }
 }

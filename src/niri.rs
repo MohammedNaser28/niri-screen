@@ -5,14 +5,112 @@
 //! canned domain state for tests. Raw JSON shapes live in [`crate::types`];
 //! everything crossing this boundary is converted to [`crate::domain`].
 
-use std::cell::Cell;
 use std::io;
 use std::process::{Command, Output as ProcessOutput};
 
 use anyhow::{Context, Result};
 
-use crate::domain::{sort_outputs, MilliHz, Mode, Output, OutputName, Position, Scale, Transform};
+use crate::domain::{
+    sort_outputs, MilliHz, Mode, Output, OutputName, OutputUpdate, Position, Scale, Transform,
+};
 use crate::types::{NiriMode, NiriOutput, NiriOutputs};
+
+/// One runtime mutation. Used in command mapping, mock recording, and errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeOp {
+    Mode,
+    Scale,
+    Position,
+    Transform,
+    Enabled,
+}
+
+impl RuntimeOp {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RuntimeOp::Mode => "mode",
+            RuntimeOp::Scale => "scale",
+            RuntimeOp::Position => "position",
+            RuntimeOp::Transform => "transform",
+            RuntimeOp::Enabled => "enabled",
+        }
+    }
+}
+
+/// Recorded runtime mutation for tests.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RuntimeCall {
+    SetMode {
+        output: String,
+        mode: Mode,
+    },
+    SetScale {
+        output: String,
+        scale: Scale,
+    },
+    SetPosition {
+        output: String,
+        position: Position,
+    },
+    SetTransform {
+        output: String,
+        transform: Transform,
+    },
+    SetEnabled {
+        output: String,
+        enabled: bool,
+    },
+    Reload,
+}
+
+/// Label of a runtime field that was successfully applied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppliedOp {
+    pub operation: RuntimeOp,
+    pub requested: String,
+}
+
+/// Successful (possibly empty) live apply. Partial failures use
+/// [`RuntimeApplyError`] instead of this type.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RuntimeApplyReport {
+    pub applied: Vec<AppliedOp>,
+}
+
+/// Live update stopped after a Niri command failed. Earlier commands in the
+/// same update may already have taken effect; Niri has no transaction.
+#[derive(Debug)]
+pub struct RuntimeApplyError {
+    pub output: String,
+    pub applied: Vec<AppliedOp>,
+    pub operation: RuntimeOp,
+    pub requested: String,
+    pub niri_error: String,
+}
+
+impl std::fmt::Display for RuntimeApplyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        writeln!(f, "Failed to apply output update for {}.", self.output)?;
+        if self.applied.is_empty() {
+            writeln!(f, "Applied: (none)")?;
+        } else {
+            writeln!(f, "Applied:")?;
+            for op in &self.applied {
+                writeln!(f, "  {}: {}", op.operation.as_str(), op.requested)?;
+            }
+        }
+        writeln!(
+            f,
+            "Failed:\n  {}: {} ({})",
+            self.operation.as_str(),
+            self.requested,
+            self.niri_error
+        )?;
+        write!(f, "The runtime state was refreshed.")
+    }
+}
+
+impl std::error::Error for RuntimeApplyError {}
 
 /// Niri runtime operations. Synchronous: this is a small local tool with no
 /// need for an async runtime.
@@ -24,6 +122,133 @@ pub trait NiriBackend: std::fmt::Debug {
     fn focused_output(&self) -> Result<Option<String>>;
     /// Ask Niri to reload its configuration file.
     fn reload_config(&self) -> Result<()>;
+
+    fn set_output_mode(&self, output: &str, mode: &Mode) -> Result<()>;
+    fn set_output_scale(&self, output: &str, scale: Scale) -> Result<()>;
+    fn set_output_position(&self, output: &str, position: Position) -> Result<()>;
+    fn set_output_transform(&self, output: &str, transform: Transform) -> Result<()>;
+    fn set_output_enabled(&self, output: &str, enabled: bool) -> Result<()>;
+}
+
+/// Apply a sparse [`crate::domain::OutputUpdate`] as sequential `niri msg output`
+/// commands. Not transactional: a later failure leaves earlier fields applied.
+///
+/// Order: enabled, then (if the output is not being turned off) mode, scale,
+/// transform, position. Verified against `niri msg output --help`.
+pub fn apply_output_update(
+    backend: &dyn NiriBackend,
+    output: &str,
+    update: &OutputUpdate,
+) -> Result<RuntimeApplyReport, RuntimeApplyError> {
+    let mut applied = Vec::new();
+    let mut turning_off = false;
+
+    if let Some(enabled) = update.enabled {
+        let requested = if enabled { "on" } else { "off" };
+        match backend.set_output_enabled(output, enabled) {
+            Ok(()) => applied.push(AppliedOp {
+                operation: RuntimeOp::Enabled,
+                requested: requested.to_string(),
+            }),
+            Err(e) => {
+                return Err(RuntimeApplyError {
+                    output: output.to_string(),
+                    applied,
+                    operation: RuntimeOp::Enabled,
+                    requested: requested.to_string(),
+                    niri_error: format!("{e:#}"),
+                });
+            }
+        }
+        turning_off = !enabled;
+    }
+
+    if turning_off {
+        return Ok(RuntimeApplyReport { applied });
+    }
+
+    if let Some(mode) = update.mode {
+        let requested = mode.config_string();
+        match backend.set_output_mode(output, &mode) {
+            Ok(()) => applied.push(AppliedOp {
+                operation: RuntimeOp::Mode,
+                requested: requested.clone(),
+            }),
+            Err(e) => {
+                return Err(RuntimeApplyError {
+                    output: output.to_string(),
+                    applied,
+                    operation: RuntimeOp::Mode,
+                    requested,
+                    niri_error: format!("{e:#}"),
+                });
+            }
+        }
+    }
+
+    if let Some(scale) = update.scale {
+        let requested = live_scale_arg(scale);
+        match backend.set_output_scale(output, scale) {
+            Ok(()) => applied.push(AppliedOp {
+                operation: RuntimeOp::Scale,
+                requested: requested.clone(),
+            }),
+            Err(e) => {
+                return Err(RuntimeApplyError {
+                    output: output.to_string(),
+                    applied,
+                    operation: RuntimeOp::Scale,
+                    requested,
+                    niri_error: format!("{e:#}"),
+                });
+            }
+        }
+    }
+
+    if let Some(transform) = update.transform {
+        let requested = transform.as_live_str().to_string();
+        match backend.set_output_transform(output, transform) {
+            Ok(()) => applied.push(AppliedOp {
+                operation: RuntimeOp::Transform,
+                requested: requested.clone(),
+            }),
+            Err(e) => {
+                return Err(RuntimeApplyError {
+                    output: output.to_string(),
+                    applied,
+                    operation: RuntimeOp::Transform,
+                    requested,
+                    niri_error: format!("{e:#}"),
+                });
+            }
+        }
+    }
+
+    if let Some(position) = update.position {
+        let requested = format!("{},{}", position.x, position.y);
+        match backend.set_output_position(output, position) {
+            Ok(()) => applied.push(AppliedOp {
+                operation: RuntimeOp::Position,
+                requested: requested.clone(),
+            }),
+            Err(e) => {
+                return Err(RuntimeApplyError {
+                    output: output.to_string(),
+                    applied,
+                    operation: RuntimeOp::Position,
+                    requested,
+                    niri_error: format!("{e:#}"),
+                });
+            }
+        }
+    }
+
+    Ok(RuntimeApplyReport { applied })
+}
+
+/// Scale argument for `niri msg output <out> scale <SCALE>`.
+pub fn live_scale_arg(scale: Scale) -> String {
+    scale.0.to_string()
 }
 
 /// Command-execution seam: the real runner spawns `niri msg`, tests inject a
@@ -99,6 +324,76 @@ impl NiriBackend for RealNiriBackend {
             &["msg", "action", "load-config-file"],
             "niri load-config-file failed",
         )?;
+        Ok(())
+    }
+
+    fn set_output_mode(&self, output: &str, mode: &Mode) -> Result<()> {
+        let requested = mode.config_string();
+        self.run_output(
+            output,
+            RuntimeOp::Mode,
+            &requested,
+            &["mode".to_string(), requested.clone()],
+        )
+    }
+
+    fn set_output_scale(&self, output: &str, scale: Scale) -> Result<()> {
+        let requested = live_scale_arg(scale);
+        self.run_output(
+            output,
+            RuntimeOp::Scale,
+            &requested,
+            &["scale".to_string(), requested.clone()],
+        )
+    }
+
+    fn set_output_position(&self, output: &str, position: Position) -> Result<()> {
+        let requested = format!("{},{}", position.x, position.y);
+        self.run_output(
+            output,
+            RuntimeOp::Position,
+            &requested,
+            &[
+                "position".to_string(),
+                "set".to_string(),
+                position.x.to_string(),
+                position.y.to_string(),
+            ],
+        )
+    }
+
+    fn set_output_transform(&self, output: &str, transform: Transform) -> Result<()> {
+        let requested = transform.as_live_str().to_string();
+        self.run_output(
+            output,
+            RuntimeOp::Transform,
+            &requested,
+            &["transform".to_string(), requested.clone()],
+        )
+    }
+
+    fn set_output_enabled(&self, output: &str, enabled: bool) -> Result<()> {
+        let action = if enabled { "on" } else { "off" };
+        self.run_output(output, RuntimeOp::Enabled, action, &[action.to_string()])
+    }
+}
+
+impl RealNiriBackend {
+    fn run_output(
+        &self,
+        output: &str,
+        op: RuntimeOp,
+        requested: &str,
+        action_args: &[String],
+    ) -> Result<()> {
+        let mut args = vec!["msg".to_string(), "output".to_string(), output.to_string()];
+        args.extend(action_args.iter().cloned());
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let context = format!(
+            "output={output} operation={} requested={requested}",
+            op.as_str()
+        );
+        self.run_msg(&refs, &context)?;
         Ok(())
     }
 }
@@ -185,51 +480,189 @@ impl Mode {
     }
 }
 
-/// Test backend: canned outputs, canned focus, reload counter. Deliberately
-/// not a simulator: it serves fixed state and records `reload_config` calls.
-#[derive(Debug, Default)]
+/// Test backend: canned outputs, recorded runtime ops, optional injected
+/// failures. Deliberately not a simulator.
+#[derive(Clone, Debug)]
 pub struct MockNiriBackend {
+    state: std::rc::Rc<std::cell::RefCell<MockState>>,
+}
+
+#[derive(Debug)]
+struct MockState {
     outputs: Vec<Output>,
     focused: Option<String>,
-    reloads: Cell<usize>,
+    reloads: usize,
+    calls: Vec<RuntimeCall>,
+    fail_on: Option<RuntimeOp>,
+    fail_reload: bool,
+    outputs_calls: usize,
+    fail_outputs_on_call: Option<usize>,
+}
+
+impl Default for MockNiriBackend {
+    fn default() -> Self {
+        Self::new(vec![])
+    }
 }
 
 impl MockNiriBackend {
     pub fn new(outputs: Vec<Output>) -> Self {
         Self {
-            outputs,
-            focused: None,
-            reloads: Cell::new(0),
+            state: std::rc::Rc::new(std::cell::RefCell::new(MockState {
+                outputs,
+                focused: None,
+                reloads: 0,
+                calls: Vec::new(),
+                fail_on: None,
+                fail_reload: false,
+                outputs_calls: 0,
+                fail_outputs_on_call: None,
+            })),
         }
     }
 
-    pub fn with_focused(mut self, name: &str) -> Self {
-        self.focused = Some(name.to_string());
+    pub fn with_focused(self, name: &str) -> Self {
+        self.state.borrow_mut().focused = Some(name.to_string());
         self
     }
 
-    pub fn set_focused(&mut self, name: Option<&str>) {
-        self.focused = name.map(str::to_string);
+    pub fn set_focused(&self, name: Option<&str>) {
+        self.state.borrow_mut().focused = name.map(str::to_string);
+    }
+
+    pub fn fail_on(self, op: RuntimeOp) -> Self {
+        self.state.borrow_mut().fail_on = Some(op);
+        self
+    }
+
+    pub fn fail_reload(self) -> Self {
+        self.state.borrow_mut().fail_reload = true;
+        self
+    }
+
+    pub fn fail_outputs_on_call(self, n: usize) -> Self {
+        self.state.borrow_mut().fail_outputs_on_call = Some(n);
+        self
     }
 
     pub fn reload_count(&self) -> usize {
-        self.reloads.get()
+        self.state.borrow().reloads
+    }
+
+    pub fn calls(&self) -> Vec<RuntimeCall> {
+        self.state.borrow().calls.clone()
+    }
+
+    fn maybe_fail(&self, op: RuntimeOp, detail: &str) -> Result<()> {
+        if self.state.borrow().fail_on == Some(op) {
+            anyhow::bail!("mock failure: {detail}");
+        }
+        Ok(())
+    }
+
+    fn output_mut<R>(&self, name: &str, f: impl FnOnce(&mut Output) -> R) -> Result<R> {
+        let mut state = self.state.borrow_mut();
+        let out = state
+            .outputs
+            .iter_mut()
+            .find(|o| o.name.as_str() == name)
+            .with_context(|| format!("mock has no output {name}"))?;
+        Ok(f(out))
     }
 }
 
 impl NiriBackend for MockNiriBackend {
     fn outputs(&self) -> Result<Vec<Output>> {
-        let mut outputs = self.outputs.clone();
+        let mut state = self.state.borrow_mut();
+        state.outputs_calls += 1;
+        if state.fail_outputs_on_call == Some(state.outputs_calls) {
+            anyhow::bail!("mock failure: outputs");
+        }
+        let mut outputs = state.outputs.clone();
         sort_outputs(&mut outputs);
         Ok(outputs)
     }
 
     fn focused_output(&self) -> Result<Option<String>> {
-        Ok(self.focused.clone())
+        Ok(self.state.borrow().focused.clone())
     }
 
     fn reload_config(&self) -> Result<()> {
-        self.reloads.set(self.reloads.get() + 1);
+        let mut state = self.state.borrow_mut();
+        state.calls.push(RuntimeCall::Reload);
+        if state.fail_reload {
+            anyhow::bail!("mock failure: reload");
+        }
+        state.reloads += 1;
+        Ok(())
+    }
+
+    fn set_output_mode(&self, output: &str, mode: &Mode) -> Result<()> {
+        self.maybe_fail(RuntimeOp::Mode, &format!("mode {output}"))?;
+        self.output_mut(output, |o| {
+            o.current = Some(*mode);
+        })?;
+        self.state.borrow_mut().calls.push(RuntimeCall::SetMode {
+            output: output.to_string(),
+            mode: *mode,
+        });
+        Ok(())
+    }
+
+    fn set_output_scale(&self, output: &str, scale: Scale) -> Result<()> {
+        self.maybe_fail(RuntimeOp::Scale, &format!("scale {output}"))?;
+        self.output_mut(output, |o| {
+            o.scale = scale;
+        })?;
+        self.state.borrow_mut().calls.push(RuntimeCall::SetScale {
+            output: output.to_string(),
+            scale,
+        });
+        Ok(())
+    }
+
+    fn set_output_position(&self, output: &str, position: Position) -> Result<()> {
+        self.maybe_fail(RuntimeOp::Position, &format!("position {output}"))?;
+        self.output_mut(output, |o| {
+            o.position = position;
+        })?;
+        self.state
+            .borrow_mut()
+            .calls
+            .push(RuntimeCall::SetPosition {
+                output: output.to_string(),
+                position,
+            });
+        Ok(())
+    }
+
+    fn set_output_transform(&self, output: &str, transform: Transform) -> Result<()> {
+        self.maybe_fail(RuntimeOp::Transform, &format!("transform {output}"))?;
+        self.output_mut(output, |o| {
+            o.transform = transform;
+        })?;
+        self.state
+            .borrow_mut()
+            .calls
+            .push(RuntimeCall::SetTransform {
+                output: output.to_string(),
+                transform,
+            });
+        Ok(())
+    }
+
+    fn set_output_enabled(&self, output: &str, enabled: bool) -> Result<()> {
+        self.maybe_fail(RuntimeOp::Enabled, &format!("enabled {output}"))?;
+        self.output_mut(output, |o| {
+            o.enabled = enabled;
+            if !enabled {
+                o.current = None;
+            }
+        })?;
+        self.state.borrow_mut().calls.push(RuntimeCall::SetEnabled {
+            output: output.to_string(),
+            enabled,
+        });
         Ok(())
     }
 }
@@ -403,5 +836,213 @@ mod tests {
                 "focused {name} missing from outputs"
             );
         }
+    }
+
+    #[test]
+    fn live_mode_string_uses_three_decimal_milli_hz() {
+        let mode = Mode {
+            width: 2560,
+            height: 1440,
+            refresh: MilliHz(143981),
+            preferred: false,
+        };
+        assert_eq!(mode.config_string(), "2560x1440@143.981");
+        assert_eq!(live_scale_arg(Scale(1.25)), "1.25");
+        assert_eq!(live_scale_arg(Scale(1.0)), "1");
+    }
+
+    #[test]
+    fn real_backend_builds_verified_output_commands() {
+        use std::sync::{Arc, Mutex};
+        let log: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let log2 = log.clone();
+        let backend = RealNiriBackend::with_runner(move |args| {
+            log2.lock()
+                .unwrap()
+                .push(args.iter().map(|s| (*s).to_string()).collect());
+            use std::os::unix::process::ExitStatusExt;
+            Ok(ProcessOutput {
+                status: std::process::ExitStatus::from_raw(0),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            })
+        });
+        let mode = Mode {
+            width: 1920,
+            height: 1080,
+            refresh: MilliHz(144000),
+            preferred: true,
+        };
+        backend.set_output_mode("eDP-1", &mode).unwrap();
+        backend.set_output_scale("eDP-1", Scale(1.25)).unwrap();
+        backend
+            .set_output_position("eDP-1", Position { x: 100, y: 200 })
+            .unwrap();
+        backend
+            .set_output_transform("eDP-1", Transform::Flipped90)
+            .unwrap();
+        backend.set_output_enabled("HDMI-A-1", false).unwrap();
+        backend.set_output_enabled("HDMI-A-1", true).unwrap();
+        let cmds = log.lock().unwrap().clone();
+        assert_eq!(
+            cmds,
+            vec![
+                vec!["msg", "output", "eDP-1", "mode", "1920x1080@144.000"],
+                vec!["msg", "output", "eDP-1", "scale", "1.25"],
+                vec!["msg", "output", "eDP-1", "position", "set", "100", "200"],
+                vec!["msg", "output", "eDP-1", "transform", "flipped-90"],
+                vec!["msg", "output", "HDMI-A-1", "off"],
+                vec!["msg", "output", "HDMI-A-1", "on"],
+            ]
+        );
+    }
+
+    #[test]
+    fn mutation_error_names_output_operation_and_stderr() {
+        let backend = RealNiriBackend::with_runner(failing_runner());
+        let err = backend.set_output_scale("DP-1", Scale(1.25)).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("output=DP-1"), "got: {msg}");
+        assert!(msg.contains("operation=scale"), "got: {msg}");
+        assert!(msg.contains("requested=1.25"), "got: {msg}");
+        assert!(msg.contains("niri is not running"), "got: {msg}");
+    }
+
+    fn mock_laptop() -> MockNiriBackend {
+        MockNiriBackend::new(parse_outputs_json(OUTPUTS_JSON).unwrap())
+    }
+
+    #[test]
+    fn apply_empty_update_is_noop() {
+        let backend = mock_laptop();
+        let report =
+            apply_output_update(&backend, "eDP-1", &crate::domain::OutputUpdate::default())
+                .unwrap();
+        assert!(report.applied.is_empty());
+        assert!(backend.calls().is_empty());
+    }
+
+    #[test]
+    fn apply_single_and_multi_field_updates() {
+        let backend = mock_laptop();
+        let mode = Mode {
+            width: 1920,
+            height: 1080,
+            refresh: MilliHz(60002),
+            preferred: false,
+        };
+        let single = crate::domain::OutputUpdate {
+            scale: Some(Scale(1.25)),
+            ..Default::default()
+        };
+        apply_output_update(&backend, "eDP-1", &single).unwrap();
+        assert_eq!(
+            backend.calls(),
+            vec![RuntimeCall::SetScale {
+                output: "eDP-1".into(),
+                scale: Scale(1.25)
+            }]
+        );
+
+        let backend = mock_laptop();
+        let multi = crate::domain::OutputUpdate {
+            mode: Some(mode),
+            scale: Some(Scale(1.5)),
+            position: Some(Position { x: 10, y: 20 }),
+            transform: Some(Transform::R90),
+            enabled: Some(true),
+        };
+        let report = apply_output_update(&backend, "eDP-1", &multi).unwrap();
+        assert_eq!(report.applied.len(), 5);
+        assert_eq!(
+            backend
+                .calls()
+                .iter()
+                .map(|c| match c {
+                    RuntimeCall::SetEnabled { .. } => "enabled",
+                    RuntimeCall::SetMode { .. } => "mode",
+                    RuntimeCall::SetScale { .. } => "scale",
+                    RuntimeCall::SetTransform { .. } => "transform",
+                    RuntimeCall::SetPosition { .. } => "position",
+                    RuntimeCall::Reload => "reload",
+                })
+                .collect::<Vec<_>>(),
+            vec!["enabled", "mode", "scale", "transform", "position"]
+        );
+    }
+
+    #[test]
+    fn apply_first_middle_last_failures_report_partial() {
+        let mode = Mode {
+            width: 1920,
+            height: 1080,
+            refresh: MilliHz(144000),
+            preferred: true,
+        };
+        let update = crate::domain::OutputUpdate {
+            mode: Some(mode),
+            scale: Some(Scale(1.25)),
+            position: Some(Position { x: 1, y: 2 }),
+            ..Default::default()
+        };
+
+        let first = mock_laptop().fail_on(RuntimeOp::Mode);
+        let err = apply_output_update(&first, "eDP-1", &update).unwrap_err();
+        assert!(err.applied.is_empty());
+        assert_eq!(err.operation, RuntimeOp::Mode);
+
+        let middle = mock_laptop().fail_on(RuntimeOp::Scale);
+        let err = apply_output_update(&middle, "eDP-1", &update).unwrap_err();
+        assert_eq!(err.applied.len(), 1);
+        assert_eq!(err.applied[0].operation, RuntimeOp::Mode);
+        assert_eq!(err.operation, RuntimeOp::Scale);
+        assert!(err.to_string().contains("Applied:"));
+        assert!(err.to_string().contains("Failed:"));
+
+        let last = mock_laptop().fail_on(RuntimeOp::Position);
+        let err = apply_output_update(&last, "eDP-1", &update).unwrap_err();
+        assert_eq!(err.applied.len(), 2);
+        assert_eq!(err.operation, RuntimeOp::Position);
+    }
+
+    #[test]
+    fn turning_off_skips_other_live_ops() {
+        let backend = mock_laptop();
+        let update = crate::domain::OutputUpdate {
+            enabled: Some(false),
+            scale: Some(Scale(2.0)),
+            ..Default::default()
+        };
+        apply_output_update(&backend, "HDMI-A-1", &update).unwrap();
+        assert_eq!(
+            backend.calls(),
+            vec![RuntimeCall::SetEnabled {
+                output: "HDMI-A-1".into(),
+                enabled: false
+            }]
+        );
+    }
+
+    #[test]
+    fn smoke_live_scale_noop_if_niri_available() {
+        let backend = RealNiriBackend::new();
+        let Ok(outputs) = backend.outputs() else {
+            return;
+        };
+        let Some(out) = outputs
+            .iter()
+            .find(|o| o.enabled && o.name.as_str() == "eDP-1")
+        else {
+            return;
+        };
+        backend
+            .set_output_scale(out.name.as_str(), out.scale)
+            .expect("re-applying current scale must succeed");
+        let after = backend.outputs().expect("refresh after live scale");
+        let again = after
+            .iter()
+            .find(|o| o.name.as_str() == out.name.as_str())
+            .unwrap();
+        assert_eq!(again.scale, out.scale);
     }
 }
