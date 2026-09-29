@@ -55,7 +55,7 @@ use anyhow::{Context, Result};
 use kdl::{KdlDocument, KdlValue};
 use thiserror::Error;
 
-use crate::types::Transform;
+use crate::domain::Transform;
 
 /// Structured configuration errors. Every variant carries the paths (and line
 /// numbers where known) a user needs to fix the problem.
@@ -108,7 +108,7 @@ pub struct ConfigChange {
 /// mode line untouched. `transform == Transform::Normal` removes an existing
 /// transform line (Niri's default); any other value upserts it.
 #[derive(Debug, Clone)]
-pub struct OutputUpdate {
+pub struct ConfigUpdate {
     pub mode: Option<String>,
     pub scale: f64,
     pub x: i32,
@@ -147,10 +147,34 @@ pub struct ConfigGraph {
     pub files: Vec<ResolvedFile>,
 }
 
+/// Persistence seam consumed by the application core.
+///
+/// [`ConfigStore`] already exposes this API; the trait exists so Core
+/// depends on a backend, not on filesystem details.
+pub trait ConfigBackend {
+    fn find_output(&self, name: &str) -> Result<OutputLocation, ConfigError>;
+    fn update_output(&self, name: &str, update: &ConfigUpdate)
+        -> Result<ConfigChange, ConfigError>;
+}
+
 /// Include-aware configuration backend. Knows nothing about any UI.
 #[derive(Debug, Clone)]
 pub struct ConfigStore {
     root: PathBuf,
+}
+
+impl ConfigBackend for ConfigStore {
+    fn find_output(&self, name: &str) -> Result<OutputLocation, ConfigError> {
+        ConfigStore::find_output(self, name)
+    }
+
+    fn update_output(
+        &self,
+        name: &str,
+        update: &ConfigUpdate,
+    ) -> Result<ConfigChange, ConfigError> {
+        ConfigStore::update_output(self, name, update)
+    }
 }
 
 impl ConfigStore {
@@ -185,7 +209,7 @@ impl ConfigStore {
     pub fn update_output(
         &self,
         name: &str,
-        update: &OutputUpdate,
+        update: &ConfigUpdate,
     ) -> Result<ConfigChange, ConfigError> {
         reject_unsafe_name(name)?;
         let graph = self.resolve()?;
@@ -493,7 +517,7 @@ enum Splice {
 fn apply_update_to_source(
     source: &str,
     name: &str,
-    update: &OutputUpdate,
+    update: &ConfigUpdate,
     path: &Path,
 ) -> Result<String, ConfigError> {
     let invalid = |reason: String| ConfigError::InvalidConfig {
@@ -761,7 +785,7 @@ impl NiriConfig {
         transform: Transform,
         enabled: bool,
     ) -> Result<()> {
-        let update = OutputUpdate {
+        let update = ConfigUpdate {
             mode: mode_string.map(str::to_string),
             scale,
             x,
@@ -876,8 +900,8 @@ mod tests {
         dir
     }
 
-    fn update_enabled() -> OutputUpdate {
-        OutputUpdate {
+    fn update_enabled() -> ConfigUpdate {
+        ConfigUpdate {
             mode: Some("1920x1080@144.000".to_string()),
             scale: 1.0,
             x: 0,
@@ -967,7 +991,7 @@ mod tests {
     #[test]
     fn disable_renders_lone_off_block() {
         let src = "output \"eDP-1\" {\n    mode \"1920x1080@60.000\"\n    scale 1\n}\n";
-        let update = OutputUpdate {
+        let update = ConfigUpdate {
             enabled: false,
             ..update_enabled()
         };

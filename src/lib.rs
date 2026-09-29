@@ -1,4 +1,6 @@
 pub mod config;
-pub mod ipc;
+pub mod core;
+pub mod domain;
+pub mod niri;
 pub mod tui;
 pub mod types;
