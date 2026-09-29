@@ -1,10 +1,8 @@
-mod config;
-mod ipc;
-mod tui;
-mod types;
-
 use anyhow::Result;
 use std::process;
+
+use niri_display_manager::config::NiriConfig;
+use niri_display_manager::tui::App;
 
 fn check_niri() -> bool {
     std::process::Command::new("niri")
@@ -28,13 +26,13 @@ fn run() -> Result<()> {
         process::exit(1);
     }
 
-    let config = config::NiriConfig::new();
+    let config = NiriConfig::new();
     if !config.path().exists() {
         eprintln!("niri config not found at: {}", config.path().display());
         eprintln!("Set $NIRI_CONFIG to point to your config file.");
         process::exit(1);
     }
 
-    let mut app = tui::App::new()?;
+    let mut app = App::new()?;
     app.run()
 }
