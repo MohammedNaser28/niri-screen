@@ -17,8 +17,8 @@ pub fn fetch_outputs() -> Result<HashMap<String, OutputInfo>> {
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let map: HashMap<String, OutputInfo> = serde_json::from_str(&stdout)
-        .context("Failed to parse niri JSON output")?;
+    let map: HashMap<String, OutputInfo> =
+        serde_json::from_str(&stdout).context("Failed to parse niri JSON output")?;
 
     Ok(map)
 }
