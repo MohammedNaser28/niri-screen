@@ -161,6 +161,28 @@ impl OutputUpdate {
             + usize::from(self.transform.is_some())
             + usize::from(self.enabled.is_some())
     }
+
+    /// Overlay this sparse patch onto observed runtime fields.
+    pub fn apply_to_observed(&self, output: &mut Output) {
+        if let Some(mode) = self.mode {
+            output.current = Some(mode);
+        }
+        if let Some(scale) = self.scale {
+            output.scale = scale;
+        }
+        if let Some(position) = self.position {
+            output.position = position;
+        }
+        if let Some(transform) = self.transform {
+            output.transform = transform;
+        }
+        if let Some(enabled) = self.enabled {
+            output.enabled = enabled;
+            if !enabled {
+                output.current = None;
+            }
+        }
+    }
 }
 
 /// One human-readable pending change, derived from a sparse update.
@@ -345,6 +367,21 @@ impl OutputSettings {
         }
     }
 
+    /// Write these settings onto an observed [`Output`]. Used after a
+    /// successful apply so Core's snapshot matches what was requested even
+    /// when a backend refresh still returns pre-apply runtime data.
+    pub fn write_to_observed(&self, output: &mut Output) {
+        output.enabled = self.enabled;
+        output.scale = self.scale;
+        output.position = self.position;
+        output.transform = self.transform;
+        if !self.enabled {
+            output.current = None;
+        } else if let Some(mode) = self.mode {
+            output.current = Some(mode);
+        }
+    }
+
     /// Index of `self.mode` in `output.modes`, or `0` if unknown.
     /// UI-only helper: the domain still identifies modes by value.
     pub fn mode_index(&self, output: &Output) -> usize {
@@ -418,6 +455,137 @@ pub fn preview_rect(
     ))
 }
 
+/// World-space output rectangle in Niri global logical coordinates.
+///
+/// Position is the logical position; dimensions are logical dimensions, so
+/// scale and transform are already accounted for (see
+/// [`logical_dimensions`]). No Ratatui dependency: this is pure Niri world
+/// geometry shared by validation, layout, and hit testing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutputRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl OutputRect {
+    /// Right edge in logical pixels, computed in `i64` so large positions
+    /// plus widths cannot overflow.
+    pub fn right(self) -> i64 {
+        i64::from(self.x) + i64::from(self.width)
+    }
+
+    /// Bottom edge in logical pixels.
+    pub fn bottom(self) -> i64 {
+        i64::from(self.y) + i64::from(self.height)
+    }
+}
+
+/// Positive-area intersection of two world rectangles, in logical pixels.
+///
+/// Edge-touching (`a.right == b.left`, `a.bottom == b.top`, corners) is
+/// NOT an overlap: Niri only repositions outputs whose areas intersect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Overlap {
+    pub x_overlap: u32,
+    pub y_overlap: u32,
+}
+
+impl Overlap {
+    pub fn area(self) -> u64 {
+        u64::from(self.x_overlap) * u64::from(self.y_overlap)
+    }
+}
+
+/// Positive-area intersection of `a` and `b`, or `None` when they merely
+/// touch or are disjoint.
+pub fn rect_overlap(a: &OutputRect, b: &OutputRect) -> Option<Overlap> {
+    let x_overlap = a.right().min(b.right()) - i64::from(a.x.max(b.x));
+    let y_overlap = a.bottom().min(b.bottom()) - i64::from(a.y.max(b.y));
+    if x_overlap > 0 && y_overlap > 0 {
+        Some(Overlap {
+            // Bounded by both widths/heights, so the `u32` range holds.
+            x_overlap: u32::try_from(x_overlap).unwrap_or(u32::MAX),
+            y_overlap: u32::try_from(y_overlap).unwrap_or(u32::MAX),
+        })
+    } else {
+        None
+    }
+}
+
+/// One overlapping pair in a draft layout, with the rectangles that
+/// produced it so messages can name positions and extents.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayoutOverlap {
+    pub first: String,
+    pub second: String,
+    pub first_rect: OutputRect,
+    pub second_rect: OutputRect,
+    pub overlap: Overlap,
+}
+
+/// Check every pair in a complete draft world for positive-area
+/// intersection.
+///
+/// Each entry is `(observed output, desired settings)`; entries whose
+/// desired state is disabled (or has no known mode) occupy no space and
+/// are skipped. Pair order follows entry order, so results are
+/// deterministic.
+pub fn find_layout_overlaps(entries: &[(Output, OutputSettings)]) -> Vec<LayoutOverlap> {
+    let rects: Vec<(String, OutputRect)> = entries
+        .iter()
+        .filter_map(|(output, settings)| {
+            let (pos, size) = preview_rect(output, Some(settings))?;
+            Some((
+                output.name.to_string(),
+                OutputRect {
+                    x: pos.x,
+                    y: pos.y,
+                    width: size.width,
+                    height: size.height,
+                },
+            ))
+        })
+        .collect();
+    let mut out = Vec::new();
+    for (i, (first, a)) in rects.iter().enumerate() {
+        for (second, b) in rects.iter().skip(i + 1) {
+            if let Some(overlap) = rect_overlap(a, b) {
+                out.push(LayoutOverlap {
+                    first: first.clone(),
+                    second: second.clone(),
+                    first_rect: *a,
+                    second_rect: *b,
+                    overlap,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Human-readable refusal message for overlapping draft layouts, e.g.
+/// `Cannot apply layout:\n  eDP-1 (631,456) overlaps HDMI-A-1 (2446,475)
+/// by 105 × 1061 logical px.`
+pub fn format_layout_overlaps(overlaps: &[LayoutOverlap]) -> String {
+    let mut lines = vec!["Cannot apply layout:".to_string()];
+    for o in overlaps {
+        lines.push(format!(
+            "  {} ({},{}) overlaps {} ({},{}) by {} × {} logical px.",
+            o.first,
+            o.first_rect.x,
+            o.first_rect.y,
+            o.second,
+            o.second_rect.x,
+            o.second_rect.y,
+            o.overlap.x_overlap,
+            o.overlap.y_overlap,
+        ));
+    }
+    lines.join("\n")
+}
+
 /// Reusable domain validation failures.
 #[derive(Debug, Error, PartialEq)]
 pub enum ValidationError {
@@ -429,6 +597,8 @@ pub enum ValidationError {
     UnknownMode(String, String),
     #[error("unknown output \"{0}\"")]
     UnknownOutput(String),
+    #[error("{0}")]
+    OverlappingLayout(String),
 }
 
 /// Niri rejects scales at or below 0 and above 10.
@@ -627,12 +797,123 @@ impl Transform {
             Transform::Flipped270 => "Flipped 270°",
         }
     }
+
+    /// Parse a user-facing transform token (CLI / docs).
+    ///
+    /// Accepts config spellings (`normal`, `flipped-90`) plus a few aliases
+    /// (`90`, `flipped90`). IPC-only spellings are not required here.
+    pub fn from_user(s: &str) -> Result<Self, ParseError> {
+        let key = s.trim().to_ascii_lowercase();
+        match key.as_str() {
+            "normal" | "0" => Ok(Transform::Normal),
+            "90" => Ok(Transform::R90),
+            "180" => Ok(Transform::R180),
+            "270" => Ok(Transform::R270),
+            "flipped" => Ok(Transform::Flipped),
+            "flipped-90" | "flipped90" | "flipped_90" => Ok(Transform::Flipped90),
+            "flipped-180" | "flipped180" | "flipped_180" => Ok(Transform::Flipped180),
+            "flipped-270" | "flipped270" | "flipped_270" => Ok(Transform::Flipped270),
+            _ => Err(ParseError::Transform(s.to_string())),
+        }
+    }
 }
 
 impl std::fmt::Display for Transform {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.display())
     }
+}
+
+/// User-input parse failures (CLI and other frontends). Distinct from
+/// [`ValidationError`], which is about whether a parsed value is legal
+/// against observed Niri state.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum ParseError {
+    #[error("invalid mode '{0}': expected WIDTHxHEIGHT or WIDTHxHEIGHT@REFRESH")]
+    Mode(String),
+    #[error(
+        "invalid transform '{0}': expected normal, 90, 180, 270, flipped, flipped-90, flipped-180, or flipped-270"
+    )]
+    Transform(String),
+    #[error("invalid refresh rate '{0}'")]
+    Refresh(String),
+}
+
+/// Parsed mode selector before matching against an output's reported modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModeSpec {
+    pub width: u32,
+    pub height: u32,
+    pub refresh: Option<MilliHz>,
+}
+
+impl ModeSpec {
+    pub fn label(self) -> String {
+        match self.refresh {
+            Some(r) => format!("{}x{}@{:.3}", self.width, self.height, r.as_hz()),
+            None => format!("{}x{}", self.width, self.height),
+        }
+    }
+}
+
+impl MilliHz {
+    /// Parse a Hertz token such as `144` or `143.981` into milli-Hz.
+    pub fn parse_hz_token(s: &str) -> Result<Self, ParseError> {
+        let hz: f64 = s
+            .trim()
+            .parse()
+            .map_err(|_| ParseError::Refresh(s.to_string()))?;
+        if !hz.is_finite() || hz <= 0.0 {
+            return Err(ParseError::Refresh(s.to_string()));
+        }
+        Ok(MilliHz((hz * 1000.0).round() as u32))
+    }
+}
+
+/// Parse `2560x1440` or `2560x1440@143.981`.
+pub fn parse_mode_spec(s: &str) -> Result<ModeSpec, ParseError> {
+    let normalized = s.trim().replace(['×', 'X'], "x");
+    let (res, refresh) = match normalized.split_once('@') {
+        Some((res, rest)) => (res, Some(rest)),
+        None => (normalized.as_str(), None),
+    };
+    let (w, h) = res
+        .split_once('x')
+        .ok_or_else(|| ParseError::Mode(s.to_string()))?;
+    let width: u32 = w
+        .trim()
+        .parse()
+        .map_err(|_| ParseError::Mode(s.to_string()))?;
+    let height: u32 = h
+        .trim()
+        .parse()
+        .map_err(|_| ParseError::Mode(s.to_string()))?;
+    if width == 0 || height == 0 {
+        return Err(ParseError::Mode(s.to_string()));
+    }
+    let refresh = match refresh {
+        Some(r) => Some(MilliHz::parse_hz_token(r).map_err(|_| ParseError::Mode(s.to_string()))?),
+        None => None,
+    };
+    Ok(ModeSpec {
+        width,
+        height,
+        refresh,
+    })
+}
+
+/// Resolve a parsed mode spec against modes Niri reported for `output`.
+pub fn resolve_mode(output: &Output, spec: ModeSpec) -> Result<Mode, ValidationError> {
+    if let Some(refresh) = spec.refresh {
+        return output
+            .modes
+            .iter()
+            .copied()
+            .find(|m| m.width == spec.width && m.height == spec.height && m.refresh == refresh)
+            .ok_or_else(|| ValidationError::UnknownMode(spec.label(), output.name.to_string()));
+    }
+    select_mode(&output.modes, spec.width, spec.height, None)
+        .ok_or_else(|| ValidationError::UnknownMode(spec.label(), output.name.to_string()))
 }
 
 #[cfg(test)]
@@ -1030,6 +1311,12 @@ mod tests {
             }
         );
 
+        draft.position = Position { x: 9126, y: 1247 };
+        draft.scale = Scale(1.0);
+        draft.transform = Transform::Normal;
+        let (pos, _) = preview_rect(&out, Some(&draft)).unwrap();
+        assert_eq!(pos, Position { x: 9126, y: 1247 });
+
         draft.enabled = false;
         assert!(preview_rect(&out, Some(&draft)).is_none());
     }
@@ -1055,5 +1342,283 @@ mod tests {
         assert_eq!(Transform::from_ipc("_180").unwrap(), Transform::R180);
         assert_eq!(Transform::from_ipc("_270").unwrap(), Transform::R270);
         assert_eq!(Transform::from_ipc("90").unwrap(), Transform::R90);
+    }
+
+    #[test]
+    fn parse_mode_spec_accepts_with_and_without_refresh() {
+        let a = parse_mode_spec("2560x1440@143.981").unwrap();
+        assert_eq!(
+            a,
+            ModeSpec {
+                width: 2560,
+                height: 1440,
+                refresh: Some(MilliHz(143981))
+            }
+        );
+        let b = parse_mode_spec("1920x1080").unwrap();
+        assert_eq!(b.width, 1920);
+        assert!(b.refresh.is_none());
+        assert!(parse_mode_spec("nope").is_err());
+        assert!(parse_mode_spec("2560x1440@").is_err());
+    }
+
+    #[test]
+    fn from_user_transform_aliases() {
+        assert_eq!(Transform::from_user("normal").unwrap(), Transform::Normal);
+        assert_eq!(Transform::from_user("90").unwrap(), Transform::R90);
+        assert_eq!(
+            Transform::from_user("flipped-90").unwrap(),
+            Transform::Flipped90
+        );
+        assert_eq!(
+            Transform::from_user("flipped90").unwrap(),
+            Transform::Flipped90
+        );
+        assert!(Transform::from_user("sideways").is_err());
+    }
+
+    #[test]
+    fn resolve_mode_matches_exact_refresh_or_selects() {
+        let mut out = output("eDP-1", true, 0, 0);
+        let hi = Mode {
+            width: 1920,
+            height: 1080,
+            refresh: MilliHz(144000),
+            preferred: true,
+        };
+        let lo = Mode {
+            width: 1920,
+            height: 1080,
+            refresh: MilliHz(60000),
+            preferred: false,
+        };
+        out.modes = vec![hi, lo];
+        assert_eq!(
+            resolve_mode(
+                &out,
+                ModeSpec {
+                    width: 1920,
+                    height: 1080,
+                    refresh: Some(MilliHz(60000))
+                }
+            )
+            .unwrap(),
+            lo
+        );
+        assert_eq!(
+            resolve_mode(
+                &out,
+                ModeSpec {
+                    width: 1920,
+                    height: 1080,
+                    refresh: None
+                }
+            )
+            .unwrap(),
+            hi
+        );
+        assert!(resolve_mode(
+            &out,
+            ModeSpec {
+                width: 800,
+                height: 600,
+                refresh: None
+            }
+        )
+        .is_err());
+    }
+
+    fn rect(x: i32, y: i32, w: u32, h: u32) -> OutputRect {
+        OutputRect {
+            x,
+            y,
+            width: w,
+            height: h,
+        }
+    }
+
+    #[test]
+    fn reported_session_overlap_is_detected_with_exact_amounts() {
+        // Real session from the bug report: eDP-1 right edge 631+1920=2551
+        // overlaps HDMI-A-1 left edge 2446 by 105 logical pixels.
+        let edp = rect(631, 456, 1920, 1080);
+        let hdmi = rect(2446, 475, 2560, 1440);
+        let overlap = rect_overlap(&edp, &hdmi).expect("must overlap");
+        assert_eq!(overlap.x_overlap, 105);
+        assert_eq!(overlap.y_overlap, 1536 - 475);
+        assert_eq!(overlap.area(), 105 * 1061);
+        // Symmetric.
+        assert_eq!(rect_overlap(&hdmi, &edp), Some(overlap));
+    }
+
+    #[test]
+    fn touching_edges_are_valid_not_overlaps() {
+        // Shared vertical edge.
+        assert_eq!(
+            rect_overlap(&rect(0, 0, 1920, 1080), &rect(1920, 0, 2560, 1440)),
+            None
+        );
+        // Shared horizontal edge.
+        assert_eq!(
+            rect_overlap(&rect(0, 0, 1920, 1080), &rect(0, 1080, 2560, 1440)),
+            None
+        );
+        // Negative coordinates, touching at x=0.
+        assert_eq!(
+            rect_overlap(&rect(-1920, 0, 1920, 1080), &rect(0, 0, 2560, 1440)),
+            None
+        );
+        // Corner touch only.
+        assert_eq!(
+            rect_overlap(&rect(0, 0, 1920, 1080), &rect(1920, 1080, 800, 600)),
+            None
+        );
+        // One pixel of real intersection is an overlap.
+        assert_eq!(
+            rect_overlap(&rect(0, 0, 1920, 1080), &rect(1919, 0, 800, 600)),
+            Some(Overlap {
+                x_overlap: 1,
+                y_overlap: 600
+            })
+        );
+    }
+
+    #[test]
+    fn overlap_covers_containment_and_identity() {
+        let big = rect(0, 0, 4000, 2000);
+        let small = rect(100, 100, 800, 600);
+        assert_eq!(
+            rect_overlap(&big, &small),
+            Some(Overlap {
+                x_overlap: 800,
+                y_overlap: 600
+            })
+        );
+        assert_eq!(
+            rect_overlap(&small, &small),
+            Some(Overlap {
+                x_overlap: 800,
+                y_overlap: 600
+            })
+        );
+        assert_eq!(
+            rect_overlap(&rect(0, 0, 100, 100), &rect(500, 500, 100, 100)),
+            None
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn overlap_output(
+        name: &str,
+        enabled: bool,
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+        scale: f64,
+        transform: Transform,
+    ) -> (Output, OutputSettings) {
+        let mode = Mode {
+            width: w,
+            height: h,
+            refresh: MilliHz(60000),
+            preferred: true,
+        };
+        let output = Output {
+            name: OutputName::from(name),
+            enabled,
+            modes: vec![mode],
+            current: enabled.then_some(mode),
+            position: Position { x, y },
+            scale: Scale(1.0),
+            transform: Transform::Normal,
+            make: None,
+            model: None,
+        };
+        let settings = OutputSettings {
+            enabled,
+            mode: enabled.then_some(mode),
+            scale: Scale(scale),
+            position: Position { x, y },
+            transform,
+        };
+        (output, settings)
+    }
+
+    #[test]
+    fn layout_rects_use_logical_dimensions_scale_and_rotation() {
+        // 3840x2160 at scale 2.0 is 1920x1080 logically: touching, no overlap.
+        let entries = vec![
+            overlap_output("A", true, 0, 0, 3840, 2160, 2.0, Transform::Normal),
+            overlap_output("B", true, 1920, 0, 1920, 1080, 1.0, Transform::Normal),
+        ];
+        assert!(find_layout_overlaps(&entries).is_empty());
+
+        // 90-degree rotations swap width/height for every rotated variant.
+        for t in [
+            Transform::R90,
+            Transform::R270,
+            Transform::Flipped90,
+            Transform::Flipped270,
+        ] {
+            // 1080x1920 physical, rotated, scale 1: 1920x1080 logical.
+            let entries = vec![
+                overlap_output("A", true, 0, 0, 1080, 1920, 1.0, t),
+                overlap_output("B", true, 1920, 0, 1920, 1080, 1.0, Transform::Normal),
+            ];
+            assert!(find_layout_overlaps(&entries).is_empty(), "{t:?}");
+            // One pixel left shifts into a 1px overlap.
+            let entries = vec![
+                overlap_output("A", true, 0, 0, 1080, 1920, 1.0, t),
+                overlap_output("B", true, 1919, 0, 1920, 1080, 1.0, Transform::Normal),
+            ];
+            let overlaps = find_layout_overlaps(&entries);
+            assert_eq!(overlaps.len(), 1, "{t:?}");
+            assert_eq!(overlaps[0].overlap.x_overlap, 1);
+        }
+
+        // Non-swapping transforms keep physical orientation.
+        for t in [
+            Transform::Normal,
+            Transform::R180,
+            Transform::Flipped,
+            Transform::Flipped180,
+        ] {
+            let entries = vec![
+                overlap_output("A", true, 0, 0, 1080, 1920, 1.0, t),
+                overlap_output("B", true, 1080, 0, 1920, 1080, 1.0, Transform::Normal),
+            ];
+            assert!(find_layout_overlaps(&entries).is_empty(), "{t:?}");
+        }
+    }
+
+    #[test]
+    fn find_layout_overlaps_skips_disabled_outputs() {
+        let entries = vec![
+            overlap_output("A", true, 0, 0, 1920, 1080, 1.0, Transform::Normal),
+            overlap_output("B", false, 100, 100, 1920, 1080, 1.0, Transform::Normal),
+        ];
+        assert!(find_layout_overlaps(&entries).is_empty());
+    }
+
+    #[test]
+    fn find_layout_overlaps_reports_all_pairs_deterministically() {
+        let entries = vec![
+            overlap_output("A", true, 0, 0, 2000, 2000, 1.0, Transform::Normal),
+            overlap_output("B", true, 1000, 1000, 2000, 2000, 1.0, Transform::Normal),
+            overlap_output("C", true, 1500, 1500, 2000, 2000, 1.0, Transform::Normal),
+        ];
+        let overlaps = find_layout_overlaps(&entries);
+        assert_eq!(overlaps.len(), 3);
+        assert_eq!(
+            overlaps
+                .iter()
+                .map(|o| (o.first.as_str(), o.second.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("A", "B"), ("A", "C"), ("B", "C")]
+        );
+        let msg = format_layout_overlaps(&overlaps);
+        assert!(msg.starts_with("Cannot apply layout:"), "{msg}");
+        assert!(msg.contains("A (0,0) overlaps B (1000,1000)"), "{msg}");
     }
 }

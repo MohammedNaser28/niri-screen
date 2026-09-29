@@ -1,16 +1,20 @@
 //! Application core: backend orchestration over domain state.
 //!
 //! [`Core`] owns the [`NiriBackend`] (runtime), the [`ConfigStore`]
-//! (persistence), and the observed [`AppState`]. Frontends (TUI now, CLI
-//! later) drive it; they never touch commands or files directly.
+//! (persistence), and the observed [`AppState`]. Frontends (TUI and CLI)
+//! drive it; they never touch commands or files directly.
 //!
 //! [`ApplyMode`] selects Live (`niri msg output`), Persistent (ConfigStore +
 //! reload), or LiveAndPersistent (live first, then persist + reload).
 
 use anyhow::{Context, Result};
+use std::collections::HashMap;
 
 use crate::config::{ConfigBackend, ConfigChange, ConfigStore, ConfigUpdate};
-use crate::domain::{validate_update, Output, OutputSettings, OutputUpdate};
+use crate::domain::{
+    find_layout_overlaps, format_layout_overlaps, pending_changes, validate_update, LayoutOverlap,
+    Output, OutputSettings, OutputUpdate, PendingChange, ValidationError,
+};
 use crate::niri::{apply_output_update, NiriBackend, RealNiriBackend};
 
 /// How an [`OutputUpdate`] should be applied.
@@ -47,9 +51,72 @@ pub struct AppState {
     pub focused: Option<String>,
     pub selected: Option<String>,
     pub draft: Option<OutputSettings>,
+    /// Unselected outputs with edits that have not been applied.
+    /// The selected output's editor state lives in [`Self::draft`].
+    pub pending: HashMap<String, OutputSettings>,
     pub dirty: bool,
     pub status: Option<String>,
     pub status_kind: StatusKind,
+}
+
+/// One output with unapplied edits, in output order.
+#[derive(Debug, Clone)]
+pub struct PendingTarget {
+    pub name: String,
+    pub draft: OutputSettings,
+    pub changes: Vec<PendingChange>,
+}
+
+/// One successfully applied output.
+#[derive(Debug, Clone)]
+pub struct AppliedEntry {
+    pub name: String,
+    pub changes: Vec<PendingChange>,
+}
+
+/// One output that failed to apply. The draft is retained in Core state
+/// (selected draft or parked pending) so the change remains pending when it
+/// still differs from observed state.
+#[derive(Debug, Clone)]
+pub struct FailedEntry {
+    pub name: String,
+    pub changes: Vec<PendingChange>,
+    pub error: String,
+}
+
+/// Result of [`Core::apply_pending`]: per-output successes and failures.
+///
+/// `Ok(report)` is returned even when some outputs fail; callers inspect
+/// `failed.is_empty()`. An `Err` is returned when the operation cannot run
+/// at all — currently an overlapping draft layout, which Niri would
+/// silently reposition instead of honoring.
+#[derive(Debug, Clone, Default)]
+pub struct ApplyPendingReport {
+    pub mode: Option<ApplyMode>,
+    pub applied: Vec<AppliedEntry>,
+    pub failed: Vec<FailedEntry>,
+    /// Runtime divergences noticed after applying: fields where the
+    /// refreshed Niri state differs from what was requested, meaning Niri
+    /// adjusted the layout despite valid input.
+    pub notes: Vec<String>,
+}
+
+impl ApplyPendingReport {
+    pub fn is_empty(&self) -> bool {
+        self.applied.is_empty() && self.failed.is_empty()
+    }
+
+    pub fn applied_change_count(&self) -> usize {
+        self.applied.iter().map(|a| a.changes.len()).sum()
+    }
+
+    pub fn failed_change_count(&self) -> usize {
+        self.failed.iter().map(|f| f.changes.len()).sum()
+    }
+
+    pub fn total_change_count(&self) -> usize {
+        self.applied_change_count() + self.failed_change_count()
+    }
 }
 
 #[derive(Debug)]
@@ -101,6 +168,11 @@ impl Core {
     fn refresh_inner(&mut self, keep_draft: bool) -> Result<()> {
         let keep = self.state.selected.clone();
         let keep_draft_val = keep_draft.then(|| self.state.draft.clone()).flatten();
+        let mut pending = if keep_draft {
+            self.state.pending.clone()
+        } else {
+            HashMap::new()
+        };
         let status = self.state.status.clone();
         let status_kind = self.state.status_kind;
         let outputs = self
@@ -111,35 +183,35 @@ impl Core {
             .backend
             .focused_output()
             .context("failed to fetch focused output")?;
+        pending.retain(|n, _| outputs.iter().any(|o| o.name.as_str() == n));
         let selected = keep
             .clone()
             .filter(|n| outputs.iter().any(|o| o.name.as_str() == n))
             .or_else(|| outputs.first().map(|o| o.name.as_str().to_string()));
         let draft = match (&selected, keep_draft_val) {
-            (Some(name), Some(draft)) if keep.as_deref() == Some(name.as_str()) => Some(draft),
-            (Some(name), _) => outputs
-                .iter()
-                .find(|o| o.name.as_str() == name)
-                .map(OutputSettings::from_observed),
+            (Some(name), Some(draft)) if keep.as_deref() == Some(name.as_str()) => {
+                pending.remove(name);
+                Some(draft)
+            }
+            (Some(name), _) => pending.remove(name).or_else(|| {
+                outputs
+                    .iter()
+                    .find(|o| o.name.as_str() == name)
+                    .map(OutputSettings::from_observed)
+            }),
             _ => None,
-        };
-        let dirty = match (&selected, &draft) {
-            (Some(name), Some(draft)) => outputs
-                .iter()
-                .find(|o| o.name.as_str() == name)
-                .map(|o| draft != &OutputSettings::from_observed(o))
-                .unwrap_or(false),
-            _ => false,
         };
         self.state = AppState {
             outputs,
             focused,
             selected,
             draft,
-            dirty,
+            pending,
+            dirty: false,
             status,
             status_kind,
         };
+        self.recompute_dirty();
         Ok(())
     }
 
@@ -171,6 +243,128 @@ impl Core {
         self.state.draft.as_ref()
     }
 
+    /// Editor settings for `name`: the live draft if selected, otherwise a
+    /// parked pending edit.
+    pub fn draft_for(&self, name: &str) -> Option<&OutputSettings> {
+        if self.state.selected.as_deref() == Some(name) {
+            self.state.draft.as_ref()
+        } else {
+            self.state.pending.get(name)
+        }
+    }
+
+    /// All outputs with unapplied edits, in deterministic output order.
+    ///
+    /// The source of truth is `observed -> draft -> pending_changes()`:
+    /// the selected draft plus every parked pending edit that still differs
+    /// from observed state. Selection is irrelevant here.
+    pub fn pending_targets(&self) -> Vec<PendingTarget> {
+        let mut out = Vec::new();
+        for output in &self.state.outputs {
+            let name = output.name.as_str();
+            let draft = self.draft_for(name);
+            let Some(draft) = draft else { continue };
+            let changes = pending_changes(output, draft);
+            if changes.is_empty() {
+                continue;
+            }
+            out.push(PendingTarget {
+                name: name.to_string(),
+                draft: draft.clone(),
+                changes,
+            });
+        }
+        out
+    }
+
+    /// Per-output pending changes, in output order. Empty when clean.
+    pub fn pending_per_output(&self) -> Vec<(String, Vec<PendingChange>)> {
+        self.pending_targets()
+            .into_iter()
+            .map(|t| (t.name, t.changes))
+            .collect()
+    }
+
+    /// Total number of pending field changes across all outputs.
+    pub fn pending_change_count(&self) -> usize {
+        self.pending_targets().iter().map(|t| t.changes.len()).sum()
+    }
+
+    /// Complete draft world: every observed output paired with its desired
+    /// settings (the selected draft, a parked pending edit, or observed
+    /// state when untouched), in output order.
+    fn draft_layout_entries(&self) -> Vec<(Output, OutputSettings)> {
+        self.state
+            .outputs
+            .iter()
+            .map(|o| {
+                let draft = self
+                    .draft_for(o.name.as_str())
+                    .cloned()
+                    .unwrap_or_else(|| OutputSettings::from_observed(o));
+                (o.clone(), draft)
+            })
+            .collect()
+    }
+
+    /// Overlapping pairs in the complete draft world (see
+    /// [`find_layout_overlaps`]). Used for pre-apply validation and for
+    /// the TUI overlap warning while editing.
+    pub fn layout_overlaps(&self) -> Vec<LayoutOverlap> {
+        find_layout_overlaps(&self.draft_layout_entries())
+    }
+
+    /// Refuse draft layouts Niri would silently reposition: any
+    /// positive-area intersection in the complete draft world. Operates on
+    /// drafts (not just observed state) and validates all outputs together.
+    pub fn validate_draft_layout(&self) -> Result<(), ValidationError> {
+        let overlaps = self.layout_overlaps();
+        if overlaps.is_empty() {
+            Ok(())
+        } else {
+            Err(ValidationError::OverlappingLayout(format_layout_overlaps(
+                &overlaps,
+            )))
+        }
+    }
+
+    /// Validate the hypothetical layout that would result from applying a
+    /// single `update` to `name` on top of observed state. Only pairs
+    /// involving `name` can newly overlap, so unrelated pre-existing
+    /// overlaps never block an innocent single-output change. Unapplied
+    /// drafts are ignored: a single apply sends only this update, so only
+    /// the observed world plus the update determines the runtime result.
+    fn validate_single_layout(
+        &self,
+        name: &str,
+        update: &OutputUpdate,
+    ) -> Result<(), ValidationError> {
+        let mut entries: Vec<(Output, OutputSettings)> = self
+            .state
+            .outputs
+            .iter()
+            .map(|o| (o.clone(), OutputSettings::from_observed(o)))
+            .collect();
+        let Some(entry) = entries.iter_mut().find(|(o, _)| o.name.as_str() == name) else {
+            return Ok(());
+        };
+        update.apply_to_observed(&mut entry.0);
+        // Rectangles are built from settings, so re-derive the desired
+        // settings from the hypothetical output.
+        entry.1 = OutputSettings::from_observed(&entry.0);
+        let overlaps = find_layout_overlaps(&entries)
+            .into_iter()
+            .filter(|o| o.first == name || o.second == name)
+            .collect::<Vec<_>>();
+        if overlaps.is_empty() {
+            Ok(())
+        } else {
+            Err(ValidationError::OverlappingLayout(format_layout_overlaps(
+                &overlaps,
+            )))
+        }
+    }
+
     pub fn draft_mut(&mut self) -> Option<&mut OutputSettings> {
         self.state.draft.as_mut()
     }
@@ -181,6 +375,65 @@ impl Core {
 
     pub fn mark_dirty(&mut self) {
         self.state.dirty = true;
+    }
+
+    /// Recompute dirty from the selected draft, parked pending edits, and
+    /// observed state.
+    pub fn recompute_dirty(&mut self) {
+        let selected_dirty = match (&self.state.selected, &self.state.draft) {
+            (Some(name), Some(draft)) => self
+                .state
+                .outputs
+                .iter()
+                .find(|o| o.name.as_str() == name)
+                .is_some_and(|o| draft != &OutputSettings::from_observed(o)),
+            _ => false,
+        };
+        let pending_dirty = self.state.pending.iter().any(|(name, draft)| {
+            self.state
+                .outputs
+                .iter()
+                .find(|o| o.name.as_str() == name)
+                .is_some_and(|o| draft != &OutputSettings::from_observed(o))
+        });
+        self.state.dirty = selected_dirty || pending_dirty;
+    }
+
+    fn park_current_draft(&mut self) {
+        let Some(name) = self.state.selected.clone() else {
+            return;
+        };
+        let Some(draft) = self.state.draft.clone() else {
+            return;
+        };
+        let differs = self
+            .get(&name)
+            .is_some_and(|o| draft != OutputSettings::from_observed(o));
+        if differs {
+            self.state.pending.insert(name, draft);
+        } else {
+            self.state.pending.remove(&name);
+        }
+    }
+
+    /// After a successful apply, make observed (and the matching draft)
+    /// match the applied patch without another Niri round-trip.
+    fn sync_after_apply(&mut self, name: &str, update: &OutputUpdate) {
+        if let Some(output) = self
+            .state
+            .outputs
+            .iter_mut()
+            .find(|o| o.name.as_str() == name)
+        {
+            update.apply_to_observed(output);
+        }
+        self.state.pending.remove(name);
+        if self.state.selected.as_deref() == Some(name) {
+            if let Some(output) = self.get(name).cloned() {
+                self.state.draft = Some(OutputSettings::from_observed(&output));
+            }
+        }
+        self.recompute_dirty();
     }
 
     pub fn status(&self) -> Option<(&str, StatusKind)> {
@@ -207,11 +460,19 @@ impl Core {
     }
 
     pub fn select_index(&mut self, idx: usize) {
-        if let Some(output) = self.state.outputs.get(idx) {
-            self.state.selected = Some(output.name.as_str().to_string());
-            self.state.draft = Some(OutputSettings::from_observed(output));
-            self.state.dirty = false;
+        let Some(output) = self.state.outputs.get(idx) else {
+            return;
+        };
+        let new_name = output.name.as_str().to_string();
+        if self.state.selected.as_deref() == Some(new_name.as_str()) {
+            return;
         }
+        let fallback = OutputSettings::from_observed(output);
+        self.park_current_draft();
+        let draft = self.state.pending.remove(&new_name).unwrap_or(fallback);
+        self.state.selected = Some(new_name);
+        self.state.draft = Some(draft);
+        self.recompute_dirty();
     }
 
     pub fn select_name(&mut self, name: &str) -> bool {
@@ -229,6 +490,11 @@ impl Core {
     }
 
     pub fn get(&self, name: &str) -> Option<&Output> {
+        self.output(name)
+    }
+
+    /// Observed output by connector name, if connected.
+    pub fn output(&self, name: &str) -> Option<&Output> {
         self.state.outputs.iter().find(|o| o.name.as_str() == name)
     }
 
@@ -258,13 +524,14 @@ impl Core {
             ApplyMode::LiveAndPersistent => {
                 let live = draft.diff_from_observed(&current);
                 let persist = draft.to_update();
-                self.apply_live_and_persistent(&name, &live, &persist)
+                self.apply_live_and_persistent(&name, &live, &persist)?;
+                Ok(())
             }
         }
     }
 
     /// Persist the current draft (config + reload). Kept for callers that
-    /// want the Phase-3 path; the TUI uses [`Self::apply_selected`].
+    /// want the Phase-3 path; the TUI uses [`Self::apply_pending`].
     pub fn persist_selected(&mut self) -> Result<ConfigChange> {
         let name = self.state.selected.clone().context("no output selected")?;
         let patch = self
@@ -275,7 +542,7 @@ impl Core {
             .to_update();
         let change = self.persist(&name, &patch)?;
         let _ = self.refresh_keep_draft();
-        self.state.dirty = false;
+        self.sync_after_apply(&name, &patch);
         Ok(change)
     }
 
@@ -283,25 +550,183 @@ impl Core {
     ///
     /// Intended as the Phase-6 CLI entry point (`set ...`) as well as the TUI.
     pub fn apply(&mut self, name: &str, update: &OutputUpdate, mode: ApplyMode) -> Result<()> {
+        self.validate_single_layout(name, update)?;
         match mode {
-            ApplyMode::Live => self.apply_live(name, update),
-            ApplyMode::Persistent => {
-                self.persist(name, update)?;
-                self.refresh_keep_draft()?;
-                self.state.dirty = false;
+            ApplyMode::Live => {
+                self.apply_live(name, update)?;
                 Ok(())
             }
-            ApplyMode::LiveAndPersistent => self.apply_live_and_persistent(name, update, update),
+            ApplyMode::Persistent => {
+                self.apply_persistent(name, update)?;
+                Ok(())
+            }
+            ApplyMode::LiveAndPersistent => {
+                self.apply_live_and_persistent(name, update, update)?;
+                Ok(())
+            }
         }
     }
 
-    fn apply_live(&mut self, name: &str, update: &OutputUpdate) -> Result<()> {
+    /// Apply **all** pending changes, independent of the selected output.
+    ///
+    /// This is the frontend-agnostic Apply entry point. The TUI (and any
+    /// future frontend) must call this instead of iterating over outputs
+    /// itself. Selection only controls editing/inspection; the pending set
+    /// (`observed -> draft -> pending_changes()`) is the source of truth.
+    ///
+    /// Semantics per mode mirror the single-output paths:
+    /// * Live: sparse diffs to the Niri runtime, then refresh observed.
+    /// * Persistent: full editor states to the [`ConfigStore`], then reload.
+    /// * Both: live first, then persist + reload, per output.
+    ///
+    /// Every pending output is attempted even when an earlier one fails.
+    /// Successful outputs are synced (observed updated, pending cleared);
+    /// failed outputs retain their edits. With zero pending changes no
+    /// backend mutation, config write, or reload is performed.
+    ///
+    /// The complete draft layout is validated first: an overlapping layout
+    /// is refused as a whole (no backend is touched) because Niri would
+    /// silently reposition outputs instead of honoring it.
+    pub fn apply_pending(&mut self, mode: ApplyMode) -> Result<ApplyPendingReport> {
+        let targets = self.pending_targets();
+        let mut report = ApplyPendingReport {
+            mode: Some(mode),
+            applied: Vec::new(),
+            failed: Vec::new(),
+            notes: Vec::new(),
+        };
+        if targets.is_empty() {
+            return Ok(report);
+        }
+        self.validate_draft_layout()?;
+        for target in targets {
+            // Re-resolve against current observed state: earlier iterations
+            // refresh observed from the backend, but the desired draft is
+            // absolute so recomputing the sparse live diff stays correct.
+            let Some(current) = self.get(&target.name).cloned() else {
+                report.failed.push(FailedEntry {
+                    name: target.name.clone(),
+                    changes: target.changes.clone(),
+                    error: format!("unknown output \"{}\"", target.name),
+                });
+                continue;
+            };
+            let live_patch = target.draft.diff_from_observed(&current);
+            let persist_patch = target.draft.to_update();
+            let outcome: Result<Vec<String>> = match mode {
+                ApplyMode::Live => {
+                    if live_patch.is_empty() {
+                        Ok(Vec::new())
+                    } else {
+                        self.apply_live(&target.name, &live_patch)
+                    }
+                }
+                ApplyMode::Persistent => self.apply_persistent(&target.name, &persist_patch),
+                ApplyMode::LiveAndPersistent => {
+                    self.apply_live_and_persistent(&target.name, &live_patch, &persist_patch)
+                }
+            };
+            match outcome {
+                Ok(notes) => {
+                    report.notes.extend(notes);
+                    report.applied.push(AppliedEntry {
+                        name: target.name,
+                        changes: target.changes,
+                    });
+                }
+                Err(e) => report.failed.push(FailedEntry {
+                    name: target.name,
+                    changes: target.changes,
+                    error: format!("{e:#}"),
+                }),
+            }
+        }
+        Ok(report)
+    }
+
+    /// Fields where the refreshed runtime state differs from what was just
+    /// requested: Niri adjusted the value instead of honoring it. Reported
+    /// as notes rather than silently accepted.
+    fn divergence_notes(name: &str, refreshed: &Output, requested: &OutputUpdate) -> Vec<String> {
+        let mut notes = Vec::new();
+        if let Some(mode) = requested.mode {
+            if refreshed.current != Some(mode) {
+                let got = refreshed
+                    .current
+                    .map(|m| m.display_label())
+                    .unwrap_or_else(|| "-".to_string());
+                notes.push(format!(
+                    "{name} mode is {got} but {} was requested (Niri adjusted the runtime state)",
+                    mode.display_label(),
+                ));
+            }
+        }
+        if let Some(scale) = requested.scale {
+            if refreshed.scale != scale {
+                notes.push(format!(
+                    "{name} scale is {:.2} but {:.2} was requested (Niri adjusted the runtime state)",
+                    refreshed.scale.0, scale.0,
+                ));
+            }
+        }
+        if let Some(pos) = requested.position {
+            if refreshed.position != pos {
+                notes.push(format!(
+                    "{name} position is {},{} but {},{} was requested (Niri adjusted the runtime state)",
+                    refreshed.position.x, refreshed.position.y, pos.x, pos.y,
+                ));
+            }
+        }
+        if let Some(transform) = requested.transform {
+            if refreshed.transform != transform {
+                notes.push(format!(
+                    "{name} transform is {} but {} was requested (Niri adjusted the runtime state)",
+                    refreshed.transform.display(),
+                    transform.display(),
+                ));
+            }
+        }
+        if let Some(enabled) = requested.enabled {
+            if refreshed.enabled != enabled {
+                notes.push(format!(
+                    "{name} is {} but {} was requested (Niri adjusted the runtime state)",
+                    if refreshed.enabled {
+                        "enabled"
+                    } else {
+                        "disabled"
+                    },
+                    if enabled { "enabled" } else { "disabled" },
+                ));
+            }
+        }
+        notes
+    }
+
+    fn apply_persistent(&mut self, name: &str, update: &OutputUpdate) -> Result<Vec<String>> {
+        self.persist(name, update)?;
+        self.refresh_keep_draft()?;
+        let notes = self
+            .get(name)
+            .cloned()
+            .map(|r| Self::divergence_notes(name, &r, update))
+            .unwrap_or_default();
+        self.sync_after_apply(name, update);
+        Ok(notes)
+    }
+
+    fn apply_live(&mut self, name: &str, update: &OutputUpdate) -> Result<Vec<String>> {
         validate_update(&self.state.outputs, name, update)?;
         match apply_output_update(&*self.backend, name, update) {
             Ok(_) => {
                 self.refresh_keep_draft()
                     .context("live update applied; failed to refresh runtime state")?;
-                Ok(())
+                let notes = self
+                    .get(name)
+                    .cloned()
+                    .map(|r| Self::divergence_notes(name, &r, update))
+                    .unwrap_or_default();
+                self.sync_after_apply(name, update);
+                Ok(notes)
             }
             Err(e) => {
                 let _ = self.refresh_keep_draft();
@@ -315,7 +740,7 @@ impl Core {
         name: &str,
         live: &OutputUpdate,
         persist: &OutputUpdate,
-    ) -> Result<()> {
+    ) -> Result<Vec<String>> {
         validate_update(&self.state.outputs, name, persist)?;
         if let Err(e) = apply_output_update(&*self.backend, name, live) {
             let _ = self.refresh_keep_draft();
@@ -324,12 +749,18 @@ impl Core {
         match self.persist(name, persist) {
             Ok(_) => {
                 if let Err(e) = self.refresh_keep_draft() {
+                    self.sync_after_apply(name, persist);
                     return Err(e).context(
                         "live and persistent updates applied; failed to refresh runtime state",
                     );
                 }
-                self.state.dirty = false;
-                Ok(())
+                let notes = self
+                    .get(name)
+                    .cloned()
+                    .map(|r| Self::divergence_notes(name, &r, persist))
+                    .unwrap_or_default();
+                self.sync_after_apply(name, persist);
+                Ok(notes)
             }
             Err(e) => {
                 let _ = self.refresh_keep_draft();
@@ -463,7 +894,7 @@ mod tests {
     }
 
     #[test]
-    fn select_switches_draft_and_clears_dirty() {
+    fn select_parks_pending_edits_instead_of_discarding() {
         let backend = MockNiriBackend::new(vec![
             test_output("eDP-1", true, 0),
             test_output("DP-2", true, 1920),
@@ -475,8 +906,14 @@ mod tests {
         assert!(core.is_dirty());
         assert!(core.select_name("DP-2"));
         assert_eq!(core.selected_name(), Some("DP-2"));
-        assert!(!core.is_dirty());
         assert_eq!(core.draft().unwrap().scale, Scale(1.0));
+        assert!(
+            core.is_dirty(),
+            "eDP-1 pending scale must survive selecting DP-2"
+        );
+        assert_eq!(core.draft_for("eDP-1").map(|d| d.scale), Some(Scale(2.0)));
+        assert!(core.select_name("eDP-1"));
+        assert_eq!(core.draft().unwrap().scale, Scale(2.0));
         assert!(!core.select_name("nope"));
     }
 
@@ -725,5 +1162,467 @@ mod tests {
             msg.contains("live update applied") || msg.contains("failed to refresh"),
             "got: {msg}"
         );
+    }
+
+    #[test]
+    fn recompute_dirty_tracks_draft_vs_observed() {
+        let (_dir, mut core) = seeded_core("recompute-dirty");
+        assert!(!core.is_dirty());
+        core.draft_mut().unwrap().scale = Scale(1.25);
+        core.recompute_dirty();
+        assert!(core.is_dirty());
+        let start = core.draft().unwrap().position;
+        core.draft_mut().unwrap().position.x = 50;
+        core.recompute_dirty();
+        assert!(core.is_dirty());
+        core.draft_mut().unwrap().position = start;
+        core.recompute_dirty();
+        assert!(
+            core.is_dirty(),
+            "scale change should survive position restore"
+        );
+        core.draft_mut().unwrap().scale = Scale(1.0);
+        core.recompute_dirty();
+        assert!(!core.is_dirty());
+    }
+
+    fn two_outputs() -> Vec<Output> {
+        vec![
+            test_output("eDP-1", true, 0),
+            test_output("HDMI-A-1", true, 1920),
+        ]
+    }
+
+    fn apply_then_select_preserves(mode: ApplyMode, name: &str) {
+        let backend = MockNiriBackend::new(two_outputs());
+        let (_dir, store) = fixture_store(name, "simple");
+        let mut core = Core::load(Box::new(backend), store).unwrap();
+        // Negative-x placement: adjacent to HDMI-A-1 without overlapping it
+        // (overlapping drafts are now refused before Apply).
+        core.draft_mut().unwrap().position = Position { x: -320, y: 200 };
+        core.mark_dirty();
+        core.apply_selected(mode).unwrap();
+        assert_eq!(
+            core.get("eDP-1").unwrap().position,
+            Position { x: -320, y: 200 },
+            "{mode:?} observed after apply"
+        );
+        assert_eq!(
+            core.draft().unwrap().position,
+            Position { x: -320, y: 200 },
+            "{mode:?} draft after apply"
+        );
+        assert!(core.select_name("HDMI-A-1"));
+        assert_eq!(
+            core.get("eDP-1").unwrap().position,
+            Position { x: -320, y: 200 },
+            "{mode:?} eDP-1 observed after selecting HDMI-A-1"
+        );
+        assert_eq!(
+            core.get("HDMI-A-1").unwrap().position,
+            Position { x: 1920, y: 0 }
+        );
+        assert!(core.select_name("eDP-1"));
+        assert_eq!(
+            core.draft().unwrap().position,
+            Position { x: -320, y: 200 },
+            "{mode:?} draft after returning to eDP-1"
+        );
+        assert!(!core.is_dirty(), "{mode:?} should be clean after apply");
+    }
+
+    #[test]
+    fn live_apply_survives_selecting_another_output() {
+        apply_then_select_preserves(ApplyMode::Live, "sel-live");
+    }
+
+    #[test]
+    fn save_apply_survives_selecting_another_output() {
+        apply_then_select_preserves(ApplyMode::Persistent, "sel-save");
+    }
+
+    #[test]
+    fn both_apply_survives_selecting_another_output() {
+        apply_then_select_preserves(ApplyMode::LiveAndPersistent, "sel-both");
+    }
+
+    #[test]
+    fn apply_one_output_does_not_discard_other_pending() {
+        let backend = MockNiriBackend::new(two_outputs());
+        let (_dir, store) = fixture_store("pending-other", "simple");
+        let mut core = Core::load(Box::new(backend), store).unwrap();
+        core.draft_mut().unwrap().scale = Scale(1.25);
+        core.mark_dirty();
+        assert!(core.select_name("HDMI-A-1"));
+        core.draft_mut().unwrap().position = Position { x: 10, y: 20 };
+        core.recompute_dirty();
+        assert!(core.select_name("eDP-1"));
+        core.apply_selected(ApplyMode::Live).unwrap();
+        assert_eq!(core.get("eDP-1").unwrap().scale, Scale(1.25));
+        assert_eq!(
+            core.draft_for("HDMI-A-1").map(|d| d.position),
+            Some(Position { x: 10, y: 20 }),
+            "HDMI pending position must survive applying eDP-1"
+        );
+        assert!(core.is_dirty());
+        assert!(core.select_name("HDMI-A-1"));
+        assert_eq!(core.draft().unwrap().position, Position { x: 10, y: 20 });
+    }
+
+    #[test]
+    fn select_same_output_does_not_rebuild_draft() {
+        let (_dir, mut core) = seeded_core("select-same");
+        core.draft_mut().unwrap().scale = Scale(1.25);
+        core.mark_dirty();
+        assert!(core.select_name("eDP-1"));
+        assert_eq!(core.draft().unwrap().scale, Scale(1.25));
+    }
+
+    fn two_output_core(name: &str) -> (std::path::PathBuf, Core, MockNiriBackend) {
+        let backend = MockNiriBackend::new(two_outputs());
+        let probe = backend.clone();
+        let (_dir, store) = fixture_store(name, "simple");
+        let dir = _dir.clone();
+        let core = Core::load(Box::new(backend), store).unwrap();
+        (dir, core, probe)
+    }
+
+    /// Exact regression from the report: edit eDP-1, select HDMI-A-1, Save
+    /// must still apply eDP-1.
+    #[test]
+    fn apply_pending_ignores_selection_single_pending_save() {
+        let (_dir, mut core, probe) = two_output_core("pend-save-sel");
+        assert_eq!(core.selected_name(), Some("eDP-1"));
+        core.draft_mut().unwrap().position = Position { x: 4104, y: 1511 };
+        core.recompute_dirty();
+        assert!(core.select_name("HDMI-A-1"));
+        assert_eq!(core.selected_name(), Some("HDMI-A-1"));
+        assert_eq!(core.pending_change_count(), 1);
+        let report = core.apply_pending(ApplyMode::Persistent).unwrap();
+        assert_eq!(report.failed.len(), 0);
+        assert_eq!(report.applied.len(), 1);
+        assert_eq!(report.applied[0].name, "eDP-1");
+        assert_eq!(
+            core.get("eDP-1").unwrap().position,
+            Position { x: 4104, y: 1511 }
+        );
+        assert_eq!(core.pending_change_count(), 0);
+        assert!(!core.is_dirty());
+        assert_eq!(probe.reload_count(), 1);
+        let text = std::fs::read_to_string(_dir.join("config.kdl")).unwrap();
+        assert!(text.contains("position x=4104 y=1511"), "{text}");
+    }
+
+    #[test]
+    fn apply_pending_live_applies_all_regardless_of_selection() {
+        let (_dir, mut core, probe) = two_output_core("pend-live-all");
+        core.draft_mut().unwrap().position = Position { x: -320, y: 200 };
+        core.recompute_dirty();
+        assert!(core.select_name("HDMI-A-1"));
+        core.draft_mut().unwrap().scale = Scale(1.25);
+        core.recompute_dirty();
+        assert_eq!(core.selected_name(), Some("HDMI-A-1"));
+        assert_eq!(core.pending_change_count(), 2);
+        let report = core.apply_pending(ApplyMode::Live).unwrap();
+        assert!(report.failed.is_empty());
+        assert_eq!(report.applied.len(), 2);
+        assert_eq!(
+            core.get("eDP-1").unwrap().position,
+            Position { x: -320, y: 200 }
+        );
+        assert_eq!(core.get("HDMI-A-1").unwrap().scale, Scale(1.25));
+        assert_eq!(core.pending_change_count(), 0);
+        assert!(!core.is_dirty());
+        assert_eq!(probe.reload_count(), 0);
+        let calls = probe.calls();
+        assert!(
+            calls.iter().any(|c| matches!(
+                c,
+                crate::niri::RuntimeCall::SetPosition { output, .. } if output == "eDP-1"
+            )),
+            "{calls:?}"
+        );
+        assert!(
+            calls.iter().any(|c| matches!(
+                c,
+                crate::niri::RuntimeCall::SetScale { output, .. } if output == "HDMI-A-1"
+            )),
+            "{calls:?}"
+        );
+    }
+
+    #[test]
+    fn apply_pending_save_persists_all_and_reloads() {
+        let (_dir, mut core, probe) = two_output_core("pend-save-all");
+        core.draft_mut().unwrap().position = Position { x: -320, y: 200 };
+        core.recompute_dirty();
+        assert!(core.select_name("HDMI-A-1"));
+        core.draft_mut().unwrap().scale = Scale(1.25);
+        core.recompute_dirty();
+        let report = core.apply_pending(ApplyMode::Persistent).unwrap();
+        assert!(report.failed.is_empty());
+        assert_eq!(report.applied.len(), 2);
+        assert_eq!(core.pending_change_count(), 0);
+        // One reload per persisted output (existing per-output persist semantics).
+        assert_eq!(probe.reload_count(), 2);
+        assert!(
+            !probe.calls().iter().any(|c| matches!(
+                c,
+                crate::niri::RuntimeCall::SetPosition { .. }
+                    | crate::niri::RuntimeCall::SetScale { .. }
+            )),
+            "save must not send live commands: {:?}",
+            probe.calls()
+        );
+        let text = std::fs::read_to_string(_dir.join("config.kdl")).unwrap();
+        assert!(text.contains("position x=-320 y=200"), "{text}");
+        assert!(text.contains("scale 1.25"), "{text}");
+    }
+
+    #[test]
+    fn apply_pending_both_runs_live_then_persist_for_all() {
+        let (_dir, mut core, probe) = two_output_core("pend-both-all");
+        core.draft_mut().unwrap().position = Position { x: -320, y: 200 };
+        core.recompute_dirty();
+        assert!(core.select_name("HDMI-A-1"));
+        core.draft_mut().unwrap().scale = Scale(1.25);
+        core.recompute_dirty();
+        let report = core.apply_pending(ApplyMode::LiveAndPersistent).unwrap();
+        assert!(report.failed.is_empty());
+        assert_eq!(report.applied.len(), 2);
+        assert_eq!(core.pending_change_count(), 0);
+        assert_eq!(
+            core.get("eDP-1").unwrap().position,
+            Position { x: -320, y: 200 }
+        );
+        assert_eq!(probe.reload_count(), 2);
+        let text = std::fs::read_to_string(_dir.join("config.kdl")).unwrap();
+        assert!(text.contains("position x=-320 y=200"), "{text}");
+        assert!(text.contains("scale 1.25"), "{text}");
+    }
+
+    #[test]
+    fn apply_pending_noop_touches_nothing() {
+        let (dir, mut core, probe) = two_output_core("pend-noop");
+        assert_eq!(core.pending_change_count(), 0);
+        let before = std::fs::read_to_string(dir.join("config.kdl")).unwrap();
+        let report = core.apply_pending(ApplyMode::Persistent).unwrap();
+        assert!(report.is_empty());
+        assert!(probe.calls().is_empty());
+        assert_eq!(probe.reload_count(), 0);
+        let after = std::fs::read_to_string(dir.join("config.kdl")).unwrap();
+        assert_eq!(before, after);
+        let live = core.apply_pending(ApplyMode::Live).unwrap();
+        assert!(live.is_empty());
+        assert!(probe.calls().is_empty());
+    }
+
+    #[test]
+    fn apply_pending_live_partial_failure_keeps_failed_pending() {
+        let backend = MockNiriBackend::new(two_outputs()).fail_on(crate::niri::RuntimeOp::Scale);
+        let probe = backend.clone();
+        let (_dir, store) = fixture_store("pend-partial-live", "simple");
+        let mut core = Core::load(Box::new(backend), store).unwrap();
+        // eDP-1 position (succeeds) + HDMI-A-1 scale (fails on Scale op).
+        core.draft_mut().unwrap().position = Position { x: -320, y: 200 };
+        core.recompute_dirty();
+        assert!(core.select_name("HDMI-A-1"));
+        core.draft_mut().unwrap().scale = Scale(1.25);
+        core.recompute_dirty();
+        let report = core.apply_pending(ApplyMode::Live).unwrap();
+        assert_eq!(report.applied.len(), 1);
+        assert_eq!(report.failed.len(), 1);
+        assert_eq!(report.applied[0].name, "eDP-1");
+        assert_eq!(report.failed[0].name, "HDMI-A-1");
+        assert!(!report.failed[0].error.is_empty());
+        // Success stays applied; failure stays pending.
+        assert_eq!(
+            core.get("eDP-1").unwrap().position,
+            Position { x: -320, y: 200 }
+        );
+        assert_eq!(core.get("HDMI-A-1").unwrap().scale, Scale(1.0));
+        assert_eq!(core.pending_change_count(), 1);
+        assert!(core.is_dirty());
+        assert_eq!(
+            core.draft_for("HDMI-A-1").map(|d| d.scale),
+            Some(Scale(1.25))
+        );
+        let _ = probe;
+    }
+
+    #[test]
+    fn apply_pending_save_partial_failure_on_validation() {
+        let (_dir, mut core, _probe) = two_output_core("pend-partial-save");
+        core.draft_mut().unwrap().position = Position { x: -320, y: 200 };
+        core.recompute_dirty();
+        assert!(core.select_name("HDMI-A-1"));
+        // Invalid scale fails validation; eDP-1 position is valid.
+        core.draft_mut().unwrap().scale = Scale(99.0);
+        core.recompute_dirty();
+        let report = core.apply_pending(ApplyMode::Persistent).unwrap();
+        assert_eq!(report.applied.len(), 1);
+        assert_eq!(report.failed.len(), 1);
+        assert_eq!(report.applied[0].name, "eDP-1");
+        assert_eq!(report.failed[0].name, "HDMI-A-1");
+        assert!(report.failed[0].error.contains("invalid scale"));
+        assert_eq!(
+            core.get("eDP-1").unwrap().position,
+            Position { x: -320, y: 200 }
+        );
+        // Failed output remains pending with accurate count.
+        assert_eq!(core.pending_change_count(), 1);
+        assert!(core.is_dirty());
+        let text = std::fs::read_to_string(_dir.join("config.kdl")).unwrap();
+        assert!(text.contains("position x=-320 y=200"), "{text}");
+    }
+
+    #[test]
+    fn pending_count_covers_all_outputs_not_just_selected() {
+        let (_dir, mut core, _probe) = two_output_core("pend-count");
+        assert_eq!(core.pending_change_count(), 0);
+        core.draft_mut().unwrap().scale = Scale(1.25);
+        core.recompute_dirty();
+        assert_eq!(core.pending_change_count(), 1);
+        assert!(core.select_name("HDMI-A-1"));
+        // eDP-1 edit parked; HDMI clean so total still 1.
+        assert_eq!(core.pending_change_count(), 1);
+        core.draft_mut().unwrap().scale = Scale(1.5);
+        core.recompute_dirty();
+        assert_eq!(core.pending_change_count(), 2);
+    }
+
+    /// Reported session: eDP-1 (631,456 1920x1080) vs HDMI-A-1 (2446,475
+    /// 2560x1440) overlap by 105 logical px horizontally.
+    #[test]
+    fn reported_overlap_is_detected_in_draft_world() {
+        let backend = MockNiriBackend::new(vec![
+            test_output("eDP-1", true, 0),
+            test_output("HDMI-A-1", true, 1920),
+        ]);
+        // Widen HDMI to the reported 2560x1440 mode for exactness.
+        let (_dir, store) = fixture_store("overlap-reported", "simple");
+        let mut core = Core::load(Box::new(backend), store).unwrap();
+        core.draft_mut().unwrap().position = Position { x: 631, y: 456 };
+        core.recompute_dirty();
+        assert!(core.select_name("HDMI-A-1"));
+        // HDMI draft keeps x=1920; eDP spans 631..2551, HDMI 1920..3840
+        // (test mode is 1920 wide) -> 2551-1920 = 631px overlap here.
+        let overlaps = core.layout_overlaps();
+        assert_eq!(overlaps.len(), 1);
+        assert_eq!(overlaps[0].first, "eDP-1");
+        assert_eq!(overlaps[0].second, "HDMI-A-1");
+        let err = core.validate_draft_layout().unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("Cannot apply layout"), "{msg}");
+        assert!(msg.contains("eDP-1"), "{msg}");
+        assert!(msg.contains("HDMI-A-1"), "{msg}");
+    }
+
+    #[test]
+    fn apply_pending_refuses_overlapping_layout_without_touching_backends() {
+        let backend = MockNiriBackend::new(two_outputs());
+        let probe = backend.clone();
+        let (dir, store) = fixture_store("overlap-refuse", "simple");
+        let before = std::fs::read_to_string(dir.join("config.kdl")).unwrap();
+        let mut core = Core::load(Box::new(backend), store).unwrap();
+        // eDP-1 0..1920 moved to 1820..3740: 100px into HDMI-A-1 at 1920.
+        core.draft_mut().unwrap().position = Position { x: 1820, y: 0 };
+        core.recompute_dirty();
+        for mode in [
+            ApplyMode::Live,
+            ApplyMode::Persistent,
+            ApplyMode::LiveAndPersistent,
+        ] {
+            let err = core.apply_pending(mode).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains("Cannot apply layout"), "{mode:?}: {msg}");
+            assert!(msg.contains("eDP-1"), "{mode:?}: {msg}");
+            assert!(msg.contains("HDMI-A-1"), "{mode:?}: {msg}");
+        }
+        assert!(probe.calls().is_empty());
+        assert_eq!(probe.reload_count(), 0);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("config.kdl")).unwrap(),
+            before
+        );
+        // Drafts are untouched: the user fixes the position, nothing moved.
+        assert_eq!(core.pending_change_count(), 1);
+        assert!(core.is_dirty());
+        assert_eq!(core.get("eDP-1").unwrap().position, Position { x: 0, y: 0 });
+    }
+
+    #[test]
+    fn single_apply_refuses_overlapping_position_but_allows_touching() {
+        let (_dir, mut core, probe) = two_output_core("overlap-single");
+        // eDP-1 0..1920 shifted to 100..2020 overlaps HDMI-A-1 at 1920.
+        let err = core
+            .apply(
+                "eDP-1",
+                &OutputUpdate {
+                    position: Some(Position { x: 100, y: 0 }),
+                    ..Default::default()
+                },
+                ApplyMode::Live,
+            )
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("Cannot apply layout"));
+        assert!(probe.calls().is_empty());
+        // Exact edge touch (eDP-1 right == HDMI-A-1 left) stays valid.
+        core.apply(
+            "HDMI-A-1",
+            &OutputUpdate {
+                position: Some(Position { x: 1920, y: 0 }),
+                ..Default::default()
+            },
+            ApplyMode::Live,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn touching_edge_draft_applies_cleanly() {
+        let (_dir, mut core, probe) = two_output_core("overlap-touch");
+        // eDP-1 (-1920,0) touches HDMI-A-1 (1920..) with a gap: valid.
+        // Then HDMI-A-1 to x=0? No: keep it simple, stack vertically adjacent.
+        core.draft_mut().unwrap().position = Position { x: 0, y: -1080 };
+        core.recompute_dirty();
+        assert!(core.layout_overlaps().is_empty());
+        let report = core.apply_pending(ApplyMode::Live).unwrap();
+        assert!(report.failed.is_empty());
+        assert_eq!(report.applied.len(), 1);
+        assert_eq!(
+            core.get("eDP-1").unwrap().position,
+            Position { x: 0, y: -1080 }
+        );
+        assert!(!probe.calls().is_empty());
+    }
+
+    #[test]
+    fn disabled_output_is_excluded_from_overlap_validation() {
+        let (_dir, mut core, _probe) = two_output_core("overlap-disabled");
+        // Park eDP-1 exactly on top of HDMI-A-1, then disable it: no rect,
+        // no overlap, and disabling is allowed (HDMI-A-1 stays enabled).
+        core.draft_mut().unwrap().position = Position { x: 1920, y: 0 };
+        core.draft_mut().unwrap().enabled = false;
+        core.recompute_dirty();
+        assert!(core.layout_overlaps().is_empty());
+        let report = core.apply_pending(ApplyMode::Live).unwrap();
+        assert!(report.failed.is_empty());
+    }
+
+    #[test]
+    fn multi_output_pending_positions_validated_together() {
+        let (_dir, mut core, _probe) = two_output_core("overlap-multi");
+        // Each move is harmless alone, overlapping together: eDP-1 to
+        // 1000..2920 and HDMI-A-1 to 2000..3920 -> 920px intersection.
+        core.draft_mut().unwrap().position = Position { x: 1000, y: 0 };
+        core.recompute_dirty();
+        assert!(core.select_name("HDMI-A-1"));
+        core.draft_mut().unwrap().position = Position { x: 2000, y: 0 };
+        core.recompute_dirty();
+        let overlaps = core.layout_overlaps();
+        assert_eq!(overlaps.len(), 1);
+        assert_eq!(overlaps[0].overlap.x_overlap, 920);
+        assert!(core.apply_pending(ApplyMode::Live).is_err());
     }
 }
