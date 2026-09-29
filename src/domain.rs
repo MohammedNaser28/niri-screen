@@ -168,8 +168,41 @@ impl OutputSettings {
         }
     }
 
-    /// Full-field patch of this draft. Used by the TUI Apply path, which
-    /// writes the current editor state rather than a sparse diff.
+    /// Sparse patch of fields that differ from observed runtime state.
+    /// Used for live `niri msg output` so unchanged properties are not
+    /// re-sent (and cannot fail independently).
+    pub fn diff_from_observed(&self, output: &Output) -> OutputUpdate {
+        OutputUpdate {
+            mode: if self.mode != output.current {
+                self.mode
+            } else {
+                None
+            },
+            scale: if self.scale != output.scale {
+                Some(self.scale)
+            } else {
+                None
+            },
+            position: if self.position != output.position {
+                Some(self.position)
+            } else {
+                None
+            },
+            transform: if self.transform != output.transform {
+                Some(self.transform)
+            } else {
+                None
+            },
+            enabled: if self.enabled != output.enabled {
+                Some(self.enabled)
+            } else {
+                None
+            },
+        }
+    }
+
+    /// Full-field patch of this draft. Used by the persistent save path,
+    /// which writes the current editor state rather than a sparse diff.
     pub fn to_update(&self) -> OutputUpdate {
         OutputUpdate {
             mode: self.mode,
@@ -753,6 +786,28 @@ mod tests {
         assert_eq!(patch.position, Some(Position { x: 10, y: 20 }));
         assert_eq!(patch.transform, Some(Transform::R90));
         assert_eq!(patch.enabled, Some(true));
+    }
+
+    #[test]
+    fn diff_from_observed_is_sparse() {
+        let mut out = output("eDP-1", true, 0, 0);
+        let mode = Mode {
+            width: 1920,
+            height: 1080,
+            refresh: MilliHz(144000),
+            preferred: true,
+        };
+        out.modes.push(mode);
+        out.current = Some(mode);
+        let mut draft = OutputSettings::from_observed(&out);
+        assert!(draft.diff_from_observed(&out).is_empty());
+        draft.scale = Scale(1.25);
+        let patch = draft.diff_from_observed(&out);
+        assert_eq!(patch.scale, Some(Scale(1.25)));
+        assert!(patch.mode.is_none());
+        assert!(patch.position.is_none());
+        assert!(patch.transform.is_none());
+        assert!(patch.enabled.is_none());
     }
 
     #[test]

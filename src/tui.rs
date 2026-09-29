@@ -12,7 +12,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, List, ListItem, ListState, Paragraph};
 use ratatui::Frame;
 
-use crate::core::Core;
+use crate::core::{ApplyMode, Core};
 use crate::domain::{preview_rect, Output, OutputSettings, Position, Transform};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -126,8 +126,24 @@ impl App {
     }
 
     pub fn save(&mut self) -> Result<()> {
-        self.core.persist_selected()?;
+        self.core.apply_selected(ApplyMode::Persistent)?;
         Ok(())
+    }
+
+    fn apply(&mut self, mode: ApplyMode) {
+        match self.core.apply_selected(mode) {
+            Ok(()) => {
+                let msg = match mode {
+                    ApplyMode::Live => "Applied live (not saved to config)",
+                    ApplyMode::Persistent => "Saved to config and reloaded",
+                    ApplyMode::LiveAndPersistent => "Applied live and saved to config",
+                };
+                self.core.set_status(msg, false);
+            }
+            Err(e) => {
+                self.core.set_status(format!("Error: {e:#}"), true);
+            }
+        }
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> Result<()> {
@@ -329,25 +345,30 @@ impl App {
                         self.input_mode = InputMode::EditingY;
                     }
                 }
-                Focus::Apply => match self.save() {
-                    Ok(()) => {
-                        self.core.set_status("Settings saved and applied", false);
-                    }
-                    Err(e) => {
-                        self.core.set_status(format!("Error: {e}"), true);
-                    }
-                },
+                Focus::Apply => self.apply(ApplyMode::Live),
                 _ => {}
             },
-            KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                match self.save() {
-                    Ok(()) => {
-                        self.core.set_status("Settings saved and applied", false);
-                    }
-                    Err(e) => {
-                        self.core.set_status(format!("Error: {e}"), true);
-                    }
-                }
+            KeyCode::Char('l') | KeyCode::Char('L') if self.focus == Focus::Apply => {
+                self.apply(ApplyMode::Live);
+            }
+            KeyCode::Char('b') | KeyCode::Char('B') if self.focus == Focus::Apply => {
+                self.apply(ApplyMode::LiveAndPersistent);
+            }
+            KeyCode::Char('s') | KeyCode::Char('S')
+                if self.focus == Focus::Apply && !key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                self.apply(ApplyMode::Persistent);
+            }
+            KeyCode::Char('s') | KeyCode::Char('S')
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && key.modifiers.contains(KeyModifiers::SHIFT) =>
+            {
+                self.apply(ApplyMode::LiveAndPersistent);
+            }
+            KeyCode::Char('s') | KeyCode::Char('S')
+                if key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                self.apply(ApplyMode::Persistent);
             }
             _ => {}
         }
@@ -600,7 +621,10 @@ impl App {
                 Style::default().fg(Color::DarkGray),
             ),
             Span::raw("  "),
-            Span::styled(" [Ctrl+S] Save", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                " [Enter] Live  [Ctrl+S] Save  [Ctrl+Shift+S] Both",
+                Style::default().fg(Color::DarkGray),
+            ),
         ]);
         f.render_widget(Paragraph::new(title), area);
     }
@@ -610,9 +634,10 @@ impl App {
             Span::raw(" Tab:Focus  "),
             Span::raw("↑↓←→:Move  "),
             Span::raw("Drag:Position  "),
-            Span::raw("Enter:Edit  "),
+            Span::raw("Enter:Edit/Live  "),
             Span::raw("Esc:Quit  "),
-            Span::raw("^S:Save"),
+            Span::raw("^S:Save  "),
+            Span::raw("^S+Shift:Both"),
         ]);
         f.render_widget(
             Paragraph::new(help).style(Style::default().fg(Color::DarkGray)),
@@ -964,7 +989,7 @@ impl App {
             Style::default().fg(Color::DarkGray)
         };
         f.render_widget(
-            Paragraph::new("  [ Apply ]  ")
+            Paragraph::new(" [L]ive [S]ave [B]oth ")
                 .block(
                     Block::default()
                         .borders(Borders::ALL)
