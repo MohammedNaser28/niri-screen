@@ -24,17 +24,18 @@ Apply modes:
 If no subcommand is given, the TUI opens.
 
 Examples:
-  niri-display-manager list
-  niri-display-manager get eDP-1
-  niri-display-manager set eDP-1 --scale 1.25 --apply live
-  niri-display-manager set eDP-1 --position 0 0 --apply save
-  niri-display-manager set eDP-1 --mode 2560x1440@143.981 --scale 1.25 --apply both
-  niri-display-manager disable HDMI-A-1 --apply live
+  ndm list
+  ndm get eDP-1
+  ndm set eDP-1 --scale 1.25 --apply live
+  ndm set eDP-1 --position 0 0 --apply save
+  ndm set eDP-1 --mode 2560x1440@143.981 --scale 1.25 --apply both
+  ndm mirror eDP-1 HDMI-A-1 --apply live
+  ndm disable HDMI-A-1 --apply live
 ";
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "niri-display-manager",
+    name = "ndm",
     version,
     about = "Standalone terminal-first Niri display manager",
     after_help = AFTER_HELP,
@@ -77,6 +78,13 @@ pub enum Command {
     /// Disable an output (requires --apply)
     Disable {
         output: String,
+        #[command(flatten)]
+        apply: ApplyArgs,
+    },
+    /// Stack an output onto another's position (requires --apply)
+    Mirror {
+        source: String,
+        target: String,
         #[command(flatten)]
         apply: ApplyArgs,
     },
@@ -330,6 +338,18 @@ fn apply_success(name: &str, mode: ApplyMode) -> String {
     }
 }
 
+fn mirror_success(source: &str, target: &str, mode: ApplyMode) -> String {
+    match mode {
+        ApplyMode::Live => format!("{target} mirrors {source} live (not written to config)"),
+        ApplyMode::Persistent => {
+            format!("{target} mirrors {source} in configuration and reloaded")
+        }
+        ApplyMode::LiveAndPersistent => {
+            format!("{target} mirrors {source} live and in configuration")
+        }
+    }
+}
+
 /// Dispatch a parsed command against an existing [`Core`].
 pub fn run_command(command: Command, core: &mut Core, out: &mut dyn Write) -> Result<()> {
     match command {
@@ -391,6 +411,16 @@ pub fn run_command(command: Command, core: &mut Core, out: &mut dyn Write) -> Re
             core.apply(&output, &update, mode)
                 .with_context(|| format!("failed to disable '{output}'"))?;
             writeln!(out, "{}", apply_success(&output, mode))?;
+        }
+        Command::Mirror {
+            source,
+            target,
+            apply,
+        } => {
+            let mode = apply.apply.to_mode();
+            core.apply_mirror(&source, &target, mode)
+                .with_context(|| format!("failed to mirror '{target}' onto '{source}'"))?;
+            writeln!(out, "{}", mirror_success(&source, &target, mode))?;
         }
         Command::Refresh => {
             core.refresh().context("failed to refresh Niri state")?;
@@ -491,13 +521,13 @@ mod tests {
     }
 
     fn parse_ok(args: &[&str]) -> Cli {
-        let mut full = vec!["niri-display-manager"];
+        let mut full = vec!["ndm"];
         full.extend_from_slice(args);
         parse_from(&full).expect("parse")
     }
 
     fn parse_err(args: &[&str]) -> clap::Error {
-        let mut full = vec!["niri-display-manager"];
+        let mut full = vec!["ndm"];
         full.extend_from_slice(args);
         parse_from(&full).expect_err("expected clap error")
     }
@@ -566,6 +596,30 @@ mod tests {
             }
             _ => panic!("set"),
         }
+    }
+
+    #[test]
+    fn parse_mirror() {
+        match parse_ok(&["mirror", "eDP-1", "HDMI-A-1", "--apply", "live"]).command {
+            Some(Command::Mirror {
+                source,
+                target,
+                apply,
+            }) => {
+                assert_eq!(source, "eDP-1");
+                assert_eq!(target, "HDMI-A-1");
+                assert!(matches!(apply.apply, ApplyArg::Live));
+            }
+            _ => panic!("mirror"),
+        }
+        assert!(
+            parse_err(&["mirror", "eDP-1"]).kind()
+                == clap::error::ErrorKind::MissingRequiredArgument
+        );
+        assert!(
+            parse_err(&["mirror", "eDP-1", "HDMI-A-1"]).kind()
+                == clap::error::ErrorKind::MissingRequiredArgument
+        );
     }
 
     #[test]
@@ -686,6 +740,52 @@ mod tests {
             "{err:#}"
         );
         run(&["enable", "HDMI-A-1", "--apply", "live"], &mut core).unwrap();
+    }
+
+    #[test]
+    fn mirror_stacks_target_onto_source_live() {
+        let backend = MockNiriBackend::new(vec![
+            test_output("eDP-1", true, 0),
+            test_output("HDMI-A-1", true, 1920),
+        ]);
+        let probe = backend.clone();
+        let (_dir, store) = fixture_store("mirror");
+        let mut core = Core::load(Box::new(backend), store).unwrap();
+        // Same move via `set` would be refused as an overlap.
+        let err = run(
+            &["set", "HDMI-A-1", "--position", "0", "0", "--apply", "live"],
+            &mut core,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("Cannot apply layout"));
+        let out = run(
+            &["mirror", "eDP-1", "HDMI-A-1", "--apply", "live"],
+            &mut core,
+        )
+        .unwrap();
+        assert!(out.contains("HDMI-A-1 mirrors eDP-1 live"));
+        assert_eq!(
+            probe.calls(),
+            vec![crate::niri::RuntimeCall::SetPosition {
+                output: "HDMI-A-1".into(),
+                position: Position { x: 0, y: 0 },
+            }]
+        );
+    }
+
+    #[test]
+    fn mirror_rejects_self_and_unknown_outputs() {
+        let (_dir, mut core) = seeded("mirror-err", vec![test_output("eDP-1", true, 0)]);
+        let err = run(
+            &["mirror", "eDP-1", "eDP-1", "--apply", "live"],
+            &mut core,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("onto itself"));
+        let err = run(&["mirror", "DP-9", "eDP-1", "--apply", "live"], &mut core).unwrap_err();
+        assert!(format!("{err:#}").contains("was not found"));
+        let err = run(&["mirror", "eDP-1", "DP-9", "--apply", "live"], &mut core).unwrap_err();
+        assert!(format!("{err:#}").contains("was not found"));
     }
 
     #[test]

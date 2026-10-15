@@ -1,9 +1,13 @@
 [package]
 name = "niri-display-manager"
-version = "0.1.0"
+version = "0.1.0-beta.2"
 edition = "2021"
 description = "Terminal-first Niri display manager (TUI and CLI)"
 license = "MIT"
+
+[[bin]]
+name = "ndm"
+path = "src/main.rs"
 
 [dependencies]
 ratatui = "0.29"
@@ -14,4 +18,3 @@ anyhow = "1"
 kdl = { version = "6", features = ["v1-fallback"] }
 thiserror = "2"
 clap = { version = "4", features = ["derive"] }
-

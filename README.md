@@ -15,14 +15,15 @@ The TUI and CLI are frontends over the same Core. Neither talks to `niri` or con
 ## Commands
 
 ```text
-niri-display-manager              # open the TUI
-niri-display-manager tui          # same
-niri-display-manager list
-niri-display-manager get <OUTPUT>
-niri-display-manager set <OUTPUT> ... --apply live|save|both
-niri-display-manager enable <OUTPUT> --apply live|save|both
-niri-display-manager disable <OUTPUT> --apply live|save|both
-niri-display-manager refresh
+ndm              # open the TUI
+ndm tui          # same
+ndm list
+ndm get <OUTPUT>
+ndm set <OUTPUT> ... --apply live|save|both
+ndm mirror <SOURCE> <TARGET> --apply live|save|both
+ndm enable <OUTPUT> --apply live|save|both
+ndm disable <OUTPUT> --apply live|save|both
+ndm refresh
 ```
 
 Mutating commands require `--apply` so live vs save is never implicit.
@@ -42,22 +43,23 @@ Exit status is `0` on success and non-zero on failure.
 ## Examples
 
 ```bash
-niri-display-manager list
-niri-display-manager list --json
-niri-display-manager get eDP-1
-niri-display-manager get eDP-1 --json
+ndm list
+ndm list --json
+ndm get eDP-1
+ndm get eDP-1 --json
 
-niri-display-manager set eDP-1 --scale 1.25 --apply live
-niri-display-manager set eDP-1 --position 0 0 --apply save
-niri-display-manager set eDP-1 \
+ndm set eDP-1 --scale 1.25 --apply live
+ndm set eDP-1 --position 0 0 --apply save
+ndm set eDP-1 \
     --mode 2560x1440@143.981 \
     --scale 1.25 \
     --transform normal \
     --apply both
 
-niri-display-manager disable HDMI-A-1 --apply live
-niri-display-manager enable HDMI-A-1 --apply both
-niri-display-manager refresh
+ndm disable HDMI-A-1 --apply live
+ndm mirror eDP-1 HDMI-A-1 --apply live
+ndm enable HDMI-A-1 --apply both
+ndm refresh
 ```
 
 `--mode` accepts `WIDTHxHEIGHT` or `WIDTHxHEIGHT@REFRESH` (for example `1920x1080` or `2560x1440@143.981`). `--transform` accepts `normal`, `90`, `180`, `270`, `flipped`, `flipped-90`, `flipped-180`, and `flipped-270`.

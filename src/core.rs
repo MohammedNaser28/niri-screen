@@ -7,7 +7,7 @@
 //! [`ApplyMode`] selects Live (`niri msg output`), Persistent (ConfigStore +
 //! reload), or LiveAndPersistent (live first, then persist + reload).
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use std::collections::HashMap;
 
 use crate::config::{ConfigBackend, ConfigChange, ConfigStore, ConfigUpdate};
@@ -551,6 +551,37 @@ impl Core {
     /// Intended as the Phase-6 CLI entry point (`set ...`) as well as the TUI.
     pub fn apply(&mut self, name: &str, update: &OutputUpdate, mode: ApplyMode) -> Result<()> {
         self.validate_single_layout(name, update)?;
+        self.apply_unchecked(name, update, mode)
+    }
+
+    /// Stack `target` onto `source`'s position so both show the same region.
+    ///
+    /// Same mode paths as [`Self::apply`], but overlap validation is
+    /// skipped: stacking is the point. Note Niri may still reposition
+    /// overlapping outputs at runtime.
+    pub fn apply_mirror(&mut self, source: &str, target: &str, mode: ApplyMode) -> Result<()> {
+        if source == target {
+            bail!("cannot mirror '{source}' onto itself");
+        }
+        let position = self
+            .get(source)
+            .with_context(|| format!("output '{source}' was not found"))?
+            .position;
+        self.get(target)
+            .with_context(|| format!("output '{target}' was not found"))?;
+        let update = OutputUpdate {
+            position: Some(position),
+            ..Default::default()
+        };
+        self.apply_unchecked(target, &update, mode)
+    }
+
+    fn apply_unchecked(
+        &mut self,
+        name: &str,
+        update: &OutputUpdate,
+        mode: ApplyMode,
+    ) -> Result<()> {
         match mode {
             ApplyMode::Live => {
                 self.apply_live(name, update)?;
