@@ -42,6 +42,16 @@ Examples:
     propagate_version = true
 )]
 pub struct Cli {
+    /// When to use ANSI color in the TUI: always, auto, or never.
+    /// Overrides $NDM_COLOR; `auto` (the default) honors $NO_COLOR,
+    /// TERM=dumb, and TTY detection.
+    #[arg(long, value_enum, global = true, value_name = "WHEN")]
+    pub color: Option<crate::tui::ColorChoice>,
+    /// Color palette for the TUI: rgb (fixed truecolor, the default)
+    /// or ansi (ANSI-16, theme-dependent). rgb falls back to ansi when
+    /// COLORTERM is not truecolor/24bit. Overrides $NDM_PALETTE.
+    #[arg(long, value_enum, global = true, value_name = "PALETTE")]
+    pub palette: Option<crate::tui::PaletteKind>,
     #[command(subcommand)]
     pub command: Option<Command>,
 }

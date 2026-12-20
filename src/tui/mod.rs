@@ -23,7 +23,7 @@ use crate::core::{ApplyMode, ApplyPendingReport, Core, StatusKind};
 use focus::Focus;
 use interact::Interaction;
 use layout::{classify, split_body, Fit};
-pub use theme::Palette;
+pub use theme::{ColorChoice, Palette, PaletteKind};
 use theme::Role;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -63,6 +63,9 @@ pub struct App {
     theme: Palette,
     cell_aspect: f64,
     viewport: Option<Fit>,
+    /// Inner (cols, rows) the cached `viewport` was fitted against;
+    /// a size change invalidates the fit (see `ensure_viewport`).
+    viewport_inner: Option<(u16, u16)>,
     quit: bool,
 }
 
@@ -86,6 +89,7 @@ impl App {
             theme: palette,
             cell_aspect: 2.0,
             viewport: None,
+            viewport_inner: None,
             quit: false,
         })
     }
@@ -166,12 +170,13 @@ impl App {
                     Event::Key(key) => self.handle_key(key)?,
                     Event::Mouse(mouse) => self.handle_mouse(mouse)?,
                     Event::Resize(_, _) => {
-                        let aspect = canvas::detect_cell_aspect();
-                        if aspect != self.cell_aspect {
-                            self.cell_aspect = aspect;
-                            if !self.interaction.is_moving() {
-                                self.viewport = None;
-                            }
+                        self.cell_aspect = canvas::detect_cell_aspect();
+                        // Any resize changes the avail rect; refit next frame
+                        // (a proportional resize keeps the cell aspect, which
+                        // previously left a stale launch-size fit cached).
+                        if !self.interaction.is_moving() {
+                            self.viewport = None;
+                            self.viewport_inner = None;
                         }
                     }
                     _ => {}
@@ -208,39 +213,48 @@ impl App {
     fn draw_header(&self, f: &mut Frame, area: Rect) {
         let ver = env!("CARGO_PKG_VERSION");
         let left = format!(" niri Display Manager  v{ver}");
-        let (status, style) = if self.interaction.is_mirroring() {
-            (
-                format!("{} mirror mode ", self.theme.glyph(theme::Glyph::Mirror)),
-                self.theme.style(Role::Accent),
-            )
-        } else if !self.core.layout_overlaps().is_empty() {
-            (
-                format!("{} overlap ", self.theme.glyph(theme::Glyph::Error)),
-                self.theme.style(Role::Error),
-            )
-        } else if self.core.is_dirty() {
-            (
-                format!(
-                    "{} {} pending ",
-                    self.theme.glyph(theme::Glyph::Dirty),
-                    self.core.pending_change_count()
-                ),
-                self.theme.style(Role::Pending),
-            )
-        } else {
-            (
-                "no pending changes ".to_string(),
-                self.theme.style(Role::Muted),
-            )
-        };
-        let pad =
-            (area.width as usize).saturating_sub(left.chars().count() + status.chars().count());
-        let line = Line::from(vec![
+        // Mirror mode replaces the whole status; overlap and pending
+        // otherwise compose side by side (each in its own role color).
+        let (status_spans, status_len): (Vec<Span<'static>>, usize) =
+            if self.interaction.is_mirroring() {
+                let text = format!("{} mirror mode ", self.theme.glyph(theme::Glyph::Mirror));
+                let len = text.chars().count();
+                (
+                    vec![Span::styled(text, self.theme.style(Role::Accent))],
+                    len,
+                )
+            } else {
+                let mut spans: Vec<Span<'static>> = Vec::new();
+                let mut len = 0usize;
+                if !self.core.layout_overlaps().is_empty() {
+                    let text = format!("{} overlap ", self.theme.glyph(theme::Glyph::Error));
+                    len += text.chars().count();
+                    spans.push(Span::styled(text, self.theme.style(Role::Error)));
+                }
+                if self.core.is_dirty() {
+                    let text = format!(
+                        "{} {} pending ",
+                        self.theme.glyph(theme::Glyph::Dirty),
+                        self.core.pending_change_count()
+                    );
+                    len += text.chars().count();
+                    spans.push(Span::styled(text, self.theme.style(Role::Pending)));
+                }
+                if spans.is_empty() {
+                    let text = "no pending changes ".to_string();
+                    len = text.chars().count();
+                    spans.push(Span::styled(text, self.theme.style(Role::Muted)));
+                }
+                (spans, len)
+            };
+        let pad = (area.width as usize).saturating_sub(left.chars().count() + status_len);
+        let mut spans = vec![
             Span::styled(" niri Display Manager ", self.theme.style(Role::Title)),
             Span::styled(format!(" v{ver}"), self.theme.style(Role::Muted)),
             Span::raw(" ".repeat(pad)),
-            Span::styled(status, style),
-        ]);
+        ];
+        spans.extend(status_spans);
+        let line = Line::from(spans);
         f.render_widget(Paragraph::new(line), area);
     }
 
@@ -763,6 +777,21 @@ mod palette_render_tests {
             cells(&buf).any(|c| c.symbol() == "░" && c.fg == Color::Red),
             "overlap hatch must be Red"
         );
+    }
+
+    #[test]
+    fn header_shows_overlap_and_pending_together_unless_mirroring() {
+        // Dirty + overlapping draft: both header statuses appear together.
+        let buf = render_with(Palette::new(true, true), overlapping);
+        let header = text(&buf).lines().next().unwrap().to_string();
+        assert!(header.contains("! overlap"), "{header}");
+        assert!(header.contains("~ 1 pending"), "{header}");
+        // Mirror mode replaces both (ASCII palette enters mirror in render_with).
+        let buf = render_with(Palette::new(true, false), overlapping);
+        let header = text(&buf).lines().next().unwrap().to_string();
+        assert!(header.contains("mirror mode"), "{header}");
+        assert!(!header.contains("overlap"), "{header}");
+        assert!(!header.contains("pending"), "{header}");
     }
 
     #[test]

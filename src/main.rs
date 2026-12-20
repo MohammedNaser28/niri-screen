@@ -5,7 +5,7 @@ use anyhow::Result;
 use clap::Parser;
 use niri_display_manager::cli::{print_error, run_command, Cli, Command};
 use niri_display_manager::core::Core;
-use niri_display_manager::tui::{App, Palette};
+use niri_display_manager::tui::{App, ColorChoice, Palette, PaletteKind};
 
 fn main() {
     let cli = Cli::parse();
@@ -16,8 +16,10 @@ fn main() {
 }
 
 fn run(cli: Cli) -> Result<()> {
+    let color = cli.color;
+    let palette = cli.palette;
     match cli.command {
-        None | Some(Command::Tui) => run_tui(),
+        None | Some(Command::Tui) => run_tui(color, palette),
         Some(command) => {
             let mut core = Core::load_default().map_err(|e| {
                 anyhow::anyhow!("niri is not running or failed to report outputs: {e:#}")
@@ -31,7 +33,15 @@ fn run(cli: Cli) -> Result<()> {
     }
 }
 
-fn run_tui() -> Result<()> {
+fn run_tui(color: Option<ColorChoice>, palette: Option<PaletteKind>) -> Result<()> {
+    // Forced color must also clear NO_COLOR before any crossterm output:
+    // crossterm memoizes its own NO_COLOR gate on first use and would
+    // silently strip fg/bg codes the palette asked for.
+    let choice = color.unwrap_or(ColorChoice::Auto);
+    let env: std::collections::HashMap<String, String> = std::env::vars().collect();
+    if choice.is_always(&env) {
+        std::env::remove_var("NO_COLOR");
+    }
     let core = match Core::load_default() {
         Ok(core) => core,
         Err(e) => {
@@ -50,6 +60,6 @@ fn run_tui() -> Result<()> {
         process::exit(1);
     }
 
-    let mut app = App::new(core, Palette::detect())?;
+    let mut app = App::new(core, Palette::detect_with(color, palette))?;
     app.run()
 }

@@ -12,6 +12,17 @@ It can:
 
 The TUI and CLI are frontends over the same Core. Neither talks to `niri` or config files directly.
 
+![ndm TUI: outputs, layout canvas, and settings](assets/clean.png)
+
+Pending changes are marked `~`, overlaps `!`, with the old → new values in the
+settings pane and a dashed ghost of the current rectangle on the canvas:
+
+![ndm TUI with pending refresh and scale changes](assets/pending.png)
+
+Mirror mode (`c`) picks a target to stack onto the source:
+
+![ndm TUI in mirror mode](assets/mirror.png)
+
 ## Installation
 
 ```bash
@@ -32,6 +43,9 @@ ndm mirror <SOURCE> <TARGET> --apply live|save|both
 ndm enable <OUTPUT> --apply live|save|both
 ndm disable <OUTPUT> --apply live|save|both
 ndm refresh
+
+# Global TUI flags (also accepted after the subcommand)
+ndm --color always --palette ansi
 ```
 
 Mutating commands require `--apply` so live vs save is never implicit.
@@ -75,3 +89,24 @@ ndm refresh
 ## TUI
 
 With no subcommand (or with `tui`), the interactive manager opens. Keyboard and mouse both work. See in-app help (`?`) for bindings.
+
+### Color and palette
+
+Two global flags control TUI color; both have environment equivalents.
+
+| Flag | Env | Values | Default |
+|------|-----|--------|---------|
+| `--color` | `NDM_COLOR` | `always`, `auto`, `never` | `auto` |
+| `--palette` | `NDM_PALETTE` | `rgb`, `ansi` | `rgb` |
+
+Color resolution, highest first: `--color` flag, then `NDM_COLOR`, then the
+`NO_COLOR` veto (any non-empty value; `NO_COLOR=""` does not disable), then
+`TERM=dumb`, then whether stdout is a TTY. Forcing `always` also removes
+`NO_COLOR` from the process environment so the terminal backend honors it.
+
+The default palette is the fixed truecolor (`rgb`) palette: exact colors on
+every terminal, independent of terminal theme. When `COLORTERM` is not
+`truecolor`/`24bit`, it falls back to the ANSI-16 (`ansi`) palette, whose
+rendering depends on the terminal theme. `--palette ansi` (or
+`NDM_PALETTE=ansi`) opts into ANSI-16 explicitly. Color-off rules always win
+over the palette choice.

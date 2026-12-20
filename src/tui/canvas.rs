@@ -165,7 +165,9 @@ impl App {
         if inner.width == 0 || inner.height == 0 {
             return;
         }
-        if self.viewport.is_none() {
+        // Refit when unfitted or when the avail rect changed size since the
+        // cached fit (covers layout-kind switches that fire no Resize).
+        if self.viewport.is_none() || self.viewport_inner != Some((inner.width, inner.height)) {
             self.refit_viewport();
         }
     }
@@ -182,6 +184,7 @@ impl App {
             inner.height,
             self.cell_aspect,
         ));
+        self.viewport_inner = Some((inner.width, inner.height));
     }
 
     pub(super) fn canvas_fit(&self) -> super::layout::Fit {
@@ -1001,6 +1004,54 @@ mod tests {
             Some("B")
         );
         assert!(projection.hit_test(&items, 0, 23).is_none());
+    }
+
+    #[test]
+    fn two_monitor_bbox_fills_and_centers_in_118x40() {
+        // Two-monitor fixture at a 118x40 inner rect: the projected union
+        // must span >=90% of at least one axis and be centered within
+        // 1 cell on both axes (not anchored top-left, not SCALE_MAX-capped).
+        let inner = Rect::new(0, 0, 118, 40);
+        let a = WorldRect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        };
+        let b = WorldRect {
+            x: 1920,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        };
+        let fit = fit_world(&[a, b], inner.width, inner.height, 2.0);
+        let projection = Projection::new(&fit, inner);
+        let ra = projection.rect_clipped(a).unwrap();
+        let rb = projection.rect_clipped(b).unwrap();
+        let (x0, y0) = (ra.x.min(rb.x), ra.y.min(rb.y));
+        let (x1, y1) = (
+            (ra.x + ra.width).max(rb.x + rb.width),
+            (ra.y + ra.height).max(rb.y + rb.height),
+        );
+        let span_w = x1 - x0;
+        let span_h = y1 - y0;
+        assert!(
+            u32::from(span_w) * 10 >= 9 * u32::from(inner.width)
+                || u32::from(span_h) * 10 >= 9 * u32::from(inner.height),
+            "bbox {span_w}x{span_h} does not fill 90% of either axis of {inner:?}"
+        );
+        let center_x = f64::from(x0) + f64::from(span_w) / 2.0;
+        let center_y = f64::from(y0) + f64::from(span_h) / 2.0;
+        assert!(
+            (center_x - f64::from(inner.width) / 2.0).abs() <= 1.0,
+            "bbox center x {center_x} vs pane center {}",
+            f64::from(inner.width) / 2.0
+        );
+        assert!(
+            (center_y - f64::from(inner.height) / 2.0).abs() <= 1.0,
+            "bbox center y {center_y} vs pane center {}",
+            f64::from(inner.height) / 2.0
+        );
     }
 
     #[test]

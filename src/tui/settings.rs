@@ -166,7 +166,9 @@ impl App {
             );
             y = y.saturating_add(1);
         }
-        for (out_name, changes) in self.core.pending_per_output() {
+        let pending = self.core.pending_per_output();
+        let clean = pending.is_empty() && self.core.layout_overlaps().is_empty();
+        for (out_name, changes) in pending {
             if y >= inner.bottom() {
                 break;
             }
@@ -193,6 +195,35 @@ impl App {
                 );
                 f.render_widget(
                     Paragraph::new(line).style(theme.style(Role::Pending)),
+                    Rect {
+                        x: inner.x,
+                        y,
+                        width: inner.width,
+                        height: 1,
+                    },
+                );
+                y = y.saturating_add(1);
+            }
+        }
+
+        // Clean state: say so explicitly in the Pending section rather
+        // than leaving the rule followed by blank space.
+        if clean {
+            if y < inner.bottom() {
+                f.render_widget(
+                    Paragraph::new("Pending").style(theme.style(Role::Muted)),
+                    Rect {
+                        x: inner.x,
+                        y,
+                        width: inner.width,
+                        height: 1,
+                    },
+                );
+                y = y.saturating_add(1);
+            }
+            if y < inner.bottom() {
+                f.render_widget(
+                    Paragraph::new("  none · in sync with niri").style(theme.style(Role::Ok)),
                     Rect {
                         x: inner.x,
                         y,
@@ -595,6 +626,18 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("nothing to apply"), "{text}");
+        // Clean state names the empty Pending section above the Apply row.
+        assert!(text.contains("Pending"), "{text}");
+        assert!(text.contains("  none · in sync with niri"), "{text}");
+        let sync_y = text
+            .lines()
+            .position(|l| l.contains("none · in sync with niri"))
+            .unwrap();
+        let apply_y = text
+            .lines()
+            .position(|l| l.contains("Apply  [L] Live"))
+            .unwrap();
+        assert!(sync_y < apply_y, "sync line must sit above Apply:\n{text}");
         // No second separator: exactly one full-width solid rule line.
         let rule_line = format!("│{}│", "─".repeat(40));
         assert_eq!(

@@ -40,10 +40,10 @@ impl Fit {
 
 /// Lower bound: a 1920-wide panel stays at least 12 cells wide.
 /// Prevents `fit_world` from packing a 10k-pixel gap into one cell.
+/// There is deliberately no upper bound: the fit must fill the pane
+/// (a former `SCALE_MAX` capped a 1920 panel at 48 cells and made
+/// e.g. 38px/col at 118 cols unreachable).
 pub const SCALE_MIN: f64 = 12.0 / 1920.0;
-/// Upper bound: a 1920-wide panel is at most 48 cells (avoids filling the
-/// pane with a single display).
-pub const SCALE_MAX: f64 = 48.0 / 1920.0;
 
 /// World-space rectangle from domain logical geometry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,8 +197,11 @@ pub struct BodyPanes {
 ///
 /// `px_per_col` is the larger of `bbox_w / cols` and
 /// `bbox_h / (rows * aspect)` — i.e. the horizontal scale is the smaller
-/// of `cols / bbox_w` and `rows * aspect / bbox_h` — clamped so
-/// `scale` stays in [`SCALE_MIN`]..=[`SCALE_MAX`].
+/// of `cols / bbox_w` and `rows * aspect / bbox_h` — floored at
+/// [`SCALE_MIN`]. The bounding box is centered in the avail rect:
+/// `origin` is shifted back by half the slack on each axis (negative
+/// slack, when the `SCALE_MIN` floor overflows the pane, overflows
+/// symmetrically instead of clipping one side).
 pub fn fit_world(rects: &[WorldRect], cols: u16, rows: u16, aspect: f64) -> Fit {
     let aspect = if aspect > 0.0 { aspect } else { 1.0 };
     if cols == 0 || rows == 0 {
@@ -212,10 +215,14 @@ pub fn fit_world(rects: &[WorldRect], cols: u16, rows: u16, aspect: f64) -> Fit 
     let bounds = WorldBounds::from_rects(rects);
     let scale = (f64::from(cols) / bounds.width())
         .min(f64::from(rows) * aspect / bounds.height())
-        .clamp(SCALE_MIN, SCALE_MAX);
+        .max(SCALE_MIN);
+    let used_cols = bounds.width() * scale;
+    let used_rows = bounds.height() * scale / aspect;
+    let slack_cols = f64::from(cols) - used_cols;
+    let slack_rows = f64::from(rows) - used_rows;
     Fit {
-        origin_x: bounds.min_x,
-        origin_y: bounds.min_y,
+        origin_x: bounds.min_x - (slack_cols / 2.0) / scale,
+        origin_y: bounds.min_y - (slack_rows / 2.0) * (aspect / scale),
         scale,
         aspect,
     }
@@ -319,8 +326,11 @@ mod tests {
         let inner = Rect::new(0, 0, 50, 20);
         let fit = fit_world(&[edp, hdmi], inner.width, inner.height, 2.0);
         // Bounds are the monitors only; origin (0,0) is outside the view.
+        // Width fills the pane exactly, so origin_x anchors at min_x; the
+        // ~12 unused rows are split evenly, shifting origin_y up by half
+        // the slack (centering), which keeps (0,0) above the view.
         assert_eq!(fit.origin_x, 7011.0);
-        assert_eq!(fit.origin_y, 1247.0);
+        assert!(fit.origin_y > 0.0 && fit.origin_y < 1247.0, "origin_y {}", fit.origin_y);
         // eDP sits at the bounds corner: (1373-1247)px down is < 5 rows.
         assert!((1373.0 - 1247.0) * fit.scale / fit.aspect < 5.0);
         assert!(2115.0 * fit.scale > 0.0);
