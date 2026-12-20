@@ -5,7 +5,7 @@ use crossterm::event::{
 
 use super::focus::Focus;
 use super::interact::{move_step, nudge_position, Interaction, MoveSession};
-use super::layout::{contains, hit_test};
+use super::layout::contains;
 use super::App;
 use super::InputMode;
 use super::Overlay;
@@ -47,6 +47,10 @@ impl App {
             return self.handle_move_key(key);
         }
 
+        if self.interaction.is_mirroring() {
+            return self.handle_mirror_key(key);
+        }
+
         match key.code {
             KeyCode::Char('q') => {
                 if self.core.is_dirty() {
@@ -56,6 +60,11 @@ impl App {
                 }
             }
             KeyCode::Esc => {
+                // On a settings field, Esc reverts that field first; with
+                // nothing to revert it keeps its quit meaning.
+                if self.revert_focused_field() {
+                    return Ok(());
+                }
                 if self.core.is_dirty() {
                     self.overlay = Overlay::QuitConfirm;
                 } else {
@@ -80,6 +89,9 @@ impl App {
             KeyCode::BackTab => self.focus = self.focus.prev(),
             KeyCode::Char('m') => {
                 self.begin_move(None);
+            }
+            KeyCode::Char('c') => {
+                self.begin_mirror();
             }
             KeyCode::Char('l') | KeyCode::Char('L')
                 if !key.modifiers.contains(KeyModifiers::CONTROL) =>
@@ -107,6 +119,197 @@ impl App {
             _ => {}
         }
         Ok(())
+    }
+
+    /// Esc on a settings field reverts just that field to the observed
+    /// value. Returns false when the focused field is not dirty (or focus
+    /// is not on a field), so Esc falls through to its quit meaning.
+    fn revert_focused_field(&mut self) -> bool {
+        use crate::domain::OutputSettings;
+        let field = match self.focus {
+            Focus::Resolution | Focus::Refresh => "Resolution",
+            Focus::Scale => "Scale",
+            Focus::Position => "Position",
+            Focus::Transform => "Transform",
+            Focus::Enable => "Enabled",
+            _ => return false,
+        };
+        let Some(output) = self.core.selected().cloned() else {
+            return false;
+        };
+        let observed = OutputSettings::from_observed(&output);
+        let Some(draft) = self.core.draft() else {
+            return false;
+        };
+        let dirty = crate::domain::pending_changes(&output, draft)
+            .iter()
+            .any(|c| c.field == field || (field == "Resolution" && c.field == "Refresh"));
+        if !dirty {
+            return false;
+        }
+        if let Some(d) = self.core.draft_mut() {
+            match self.focus {
+                Focus::Resolution | Focus::Refresh => d.mode = observed.mode,
+                Focus::Scale => d.scale = observed.scale,
+                Focus::Position => d.position = observed.position,
+                Focus::Transform => d.transform = observed.transform,
+                Focus::Enable => d.enabled = observed.enabled,
+                _ => return false,
+            }
+        }
+        self.core.recompute_dirty();
+        true
+    }
+
+    /// Enter mirror mode: the selected output becomes the source. Needs
+    /// the Outputs pane focused and at least two enabled outputs.
+    /// Creates no draft and no pending changes.
+    fn begin_mirror(&mut self) {
+        if self.focus != Focus::Outputs || self.interaction.is_moving() {
+            return;
+        }
+        let Some(source_idx) = self.core.selected_index() else {
+            return;
+        };
+        let Some(source) = self.core.outputs().get(source_idx) else {
+            return;
+        };
+        if !source.enabled {
+            return;
+        }
+        let enabled: Vec<usize> = self
+            .core
+            .outputs()
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| o.enabled)
+            .map(|(i, _)| i)
+            .collect();
+        if enabled.len() < 2 {
+            return;
+        }
+        let target_idx = enabled
+            .iter()
+            .copied()
+            .find(|&i| i > source_idx && i != source_idx)
+            .or_else(|| enabled.iter().copied().find(|&i| i != source_idx))
+            .unwrap_or(source_idx);
+        let source_name = source.name.as_str().to_string();
+        self.interaction = Interaction::Mirror(super::interact::MirrorSession {
+            source: source_name,
+            target_idx,
+        });
+        if self.core.is_dirty() {
+            self.core.set_status_kind(
+                "Mirror applies only the mirror; pending drafts are kept untouched",
+                StatusKind::Info,
+            );
+        }
+    }
+
+    fn handle_mirror_key(&mut self, key: KeyEvent) -> Result<()> {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                // Cancelling mirror never triggers the dirty-quit prompt:
+                // mirror mode created no drafts.
+                self.interaction = Interaction::Idle;
+            }
+            KeyCode::Up | KeyCode::Char('k') => self.mirror_cycle(-1),
+            KeyCode::Down | KeyCode::Char('j') => self.mirror_cycle(1),
+            KeyCode::Char('?') => self.overlay = Overlay::Help,
+            KeyCode::Char('l') | KeyCode::Char('L') => self.apply_mirror_mode(ApplyMode::Live),
+            KeyCode::Char('s') | KeyCode::Char('S') => {
+                self.apply_mirror_mode(ApplyMode::Persistent)
+            }
+            KeyCode::Char('b') | KeyCode::Char('B') => {
+                self.apply_mirror_mode(ApplyMode::LiveAndPersistent)
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn mirror_cycle(&mut self, dir: i32) {
+        let Some(session) = self.interaction.mirror() else {
+            return;
+        };
+        let source_name = session.source.clone();
+        let current = session.target_idx;
+        let candidates: Vec<usize> = self
+            .core
+            .outputs()
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| o.enabled && o.name.as_str() != source_name)
+            .map(|(i, _)| i)
+            .collect();
+        if candidates.is_empty() {
+            return;
+        }
+        let pos = candidates.iter().position(|&i| i == current).unwrap_or(0);
+        let len = candidates.len() as i32;
+        let next = candidates[(pos as i32 + dir).rem_euclid(len) as usize];
+        if let Some(s) = self.interaction.mirror_mut() {
+            s.target_idx = next;
+        }
+    }
+
+    fn apply_mirror_mode(&mut self, mode: ApplyMode) {
+        let Some(session) = self.interaction.mirror().cloned() else {
+            return;
+        };
+        let Some(target) = self
+            .core
+            .outputs()
+            .get(session.target_idx)
+            .map(|o| o.name.as_str().to_string())
+        else {
+            return;
+        };
+        match self.core.plan_mirror(&session.source, &target) {
+            Ok(_) => {}
+            Err(e) => {
+                self.core
+                    .set_status_kind(format!("Mirror failed: {e}"), StatusKind::Error);
+                return;
+            }
+        }
+        match self.core.apply_mirror(&session.source, &target, mode) {
+            Ok(()) => {
+                self.interaction = Interaction::Idle;
+                let msg = match mode {
+                    ApplyMode::Live => {
+                        format!(
+                            "{target} mirrors {} live (not written to config)",
+                            session.source
+                        )
+                    }
+                    ApplyMode::Persistent => {
+                        format!(
+                            "{target} mirrors {} in configuration and reloaded",
+                            session.source
+                        )
+                    }
+                    ApplyMode::LiveAndPersistent => {
+                        format!(
+                            "{target} mirrors {} live and in configuration",
+                            session.source
+                        )
+                    }
+                };
+                self.core.set_status_kind(msg, StatusKind::Success);
+            }
+            Err(e) => {
+                let msg = format!("{e:#}");
+                let kind = if msg.contains("configuration was not saved") {
+                    StatusKind::Warning
+                } else {
+                    StatusKind::Error
+                };
+                self.core
+                    .set_status_kind(format!("Mirror failed: {msg}"), kind);
+            }
+        }
     }
 
     fn handle_move_key(&mut self, key: KeyEvent) -> Result<()> {
@@ -365,7 +568,7 @@ impl App {
     fn handle_editing_key(&mut self, key: KeyEvent) -> Result<()> {
         match key.code {
             KeyCode::Enter => {
-                let val: String = self.edit_buffer.drain(..).collect();
+                let val: String = std::mem::take(&mut self.edit_buffer);
                 match self.input_mode {
                     InputMode::EditingScale => {
                         if let Ok(v) = val.parse::<f64>() {
@@ -439,6 +642,10 @@ impl App {
                 if self.interaction.is_moving() {
                     return Ok(());
                 }
+                if self.interaction.is_mirroring() {
+                    self.handle_mirror_mouse_down(col, row);
+                    return Ok(());
+                }
                 if let Some(mode) = self.hit_apply(col, row) {
                     self.apply(mode);
                     return Ok(());
@@ -462,8 +669,8 @@ impl App {
                 }
                 let named: Vec<(&str, _)> =
                     items.iter().map(|i| (i.name.as_str(), i.world)).collect();
-                let fit = self.canvas_fit();
-                if let Some(name) = hit_test(&named, col, row, fit, inner) {
+                let projection = self.projection(inner);
+                if let Some(name) = projection.hit_test(&named, col, row) {
                     if let Some(pi) = self
                         .core
                         .outputs()
@@ -508,19 +715,71 @@ impl App {
             MouseEventKind::ScrollUp
                 if contains(self.hits.outputs, col, row) && !self.interaction.is_moving() =>
             {
-                let idx = self.selected_idx().saturating_sub(1);
-                self.select_output(idx);
+                if self.interaction.is_mirroring() {
+                    self.mirror_cycle(-1);
+                } else {
+                    let idx = self.selected_idx().saturating_sub(1);
+                    self.select_output(idx);
+                }
             }
             MouseEventKind::ScrollDown
                 if contains(self.hits.outputs, col, row) && !self.interaction.is_moving() =>
             {
-                let max = self.core.outputs().len().saturating_sub(1);
-                let idx = self.selected_idx().saturating_add(1).min(max);
-                self.select_output(idx);
+                if self.interaction.is_mirroring() {
+                    self.mirror_cycle(1);
+                } else {
+                    let max = self.core.outputs().len().saturating_sub(1);
+                    let idx = self.selected_idx().saturating_add(1).min(max);
+                    self.select_output(idx);
+                }
             }
             _ => {}
         }
         Ok(())
+    }
+
+    /// Mouse in mirror mode: Apply buttons apply; clicking an output row
+    /// or canvas rect picks that target. Dragging is ignored (no move
+    /// session ever starts here).
+    fn handle_mirror_mouse_down(&mut self, col: u16, row: u16) {
+        if let Some(mode) = self.hit_apply(col, row) {
+            self.apply_mirror_mode(mode);
+            return;
+        }
+        let set_target = |app: &mut App, idx: usize| {
+            let Some(session) = app.interaction.mirror() else {
+                return;
+            };
+            let source_name = session.source.clone();
+            let Some(out) = app.core.outputs().get(idx) else {
+                return;
+            };
+            if out.enabled && out.name.as_str() != source_name {
+                if let Some(s) = app.interaction.mirror_mut() {
+                    s.target_idx = idx;
+                }
+            }
+        };
+        if let Some(idx) = self.hit_output_list(col, row) {
+            set_target(self, idx);
+            return;
+        }
+        let inner = self.hits.layout_inner;
+        if inner.width < 4 || !contains(self.hits.layout, col, row) {
+            return;
+        }
+        let items = self.canvas_items();
+        let named: Vec<(&str, _)> = items.iter().map(|i| (i.name.as_str(), i.world)).collect();
+        if let Some(name) = self.projection(inner).hit_test(&named, col, row) {
+            if let Some(pi) = self
+                .core
+                .outputs()
+                .iter()
+                .position(|o| o.name.as_str() == name)
+            {
+                set_target(self, pi);
+            }
+        }
     }
 
     fn update_hover(&mut self, col: u16, row: u16) {
@@ -531,6 +790,6 @@ impl App {
         }
         let items = self.canvas_items();
         let named: Vec<(&str, _)> = items.iter().map(|i| (i.name.as_str(), i.world)).collect();
-        self.hovered = hit_test(&named, col, row, self.canvas_fit(), inner);
+        self.hovered = self.projection(inner).hit_test(&named, col, row);
     }
 }

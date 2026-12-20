@@ -5,7 +5,7 @@ use anyhow::Result;
 use clap::Parser;
 use niri_display_manager::cli::{print_error, run_command, Cli, Command};
 use niri_display_manager::core::Core;
-use niri_display_manager::tui::App;
+use niri_display_manager::tui::{App, Palette};
 
 fn main() {
     let cli = Cli::parse();
@@ -50,6 +50,6 @@ fn run_tui() -> Result<()> {
         process::exit(1);
     }
 
-    let mut app = App::new(core)?;
+    let mut app = App::new(core, Palette::detect())?;
     app.run()
 }

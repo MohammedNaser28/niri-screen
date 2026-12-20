@@ -418,6 +418,9 @@ pub fn run_command(command: Command, core: &mut Core, out: &mut dyn Write) -> Re
             apply,
         } => {
             let mode = apply.apply.to_mode();
+            core.plan_mirror(&source, &target)
+                .map_err(|e| anyhow::anyhow!("{e}"))
+                .with_context(|| format!("failed to mirror '{target}' onto '{source}'"))?;
             core.apply_mirror(&source, &target, mode)
                 .with_context(|| format!("failed to mirror '{target}' onto '{source}'"))?;
             writeln!(out, "{}", mirror_success(&source, &target, mode))?;

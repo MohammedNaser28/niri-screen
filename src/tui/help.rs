@@ -1,9 +1,9 @@
 use ratatui::layout::Rect;
 use ratatui::text::Line;
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::{Clear, Paragraph};
 use ratatui::Frame;
 
-use super::theme::Theme;
+use super::theme::Palette;
 
 pub fn help_lines() -> Vec<Line<'static>> {
     vec![
@@ -19,11 +19,18 @@ pub fn help_lines() -> Vec<Line<'static>> {
         Line::from("  Ctrl+direction   100 px"),
         Line::from("  Enter            Finish move"),
         Line::from("  Esc              Cancel move (position only)"),
-        Line::from("  f                Fit layout (includes world origin 0,0)"),
+        Line::from("  f                Fit layout to monitors"),
         Line::from(""),
         Line::from("Editing"),
         Line::from("  Enter on Position  Edit X then Y"),
         Line::from("  Enter on Scale     Type a scale value"),
+        Line::from("  Esc on a field     Revert that field"),
+        Line::from(""),
+        Line::from("Mirror"),
+        Line::from("  c                Mirror selected output (pick target)"),
+        Line::from("  Up/Down or j/k   Pick mirror target"),
+        Line::from("  L / S / B        Apply mirror live / save / both"),
+        Line::from("  Esc or q         Cancel mirror"),
         Line::from(""),
         Line::from("Actions"),
         Line::from("  L                Apply live (runtime only)"),
@@ -38,7 +45,7 @@ pub fn help_lines() -> Vec<Line<'static>> {
     ]
 }
 
-pub fn draw_help(f: &mut Frame, area: Rect, theme: &Theme) {
+pub fn draw_help(f: &mut Frame, area: Rect, theme: &Palette) {
     let width = 56u16.min(area.width.saturating_sub(4)).max(20);
     let height = 28u16.min(area.height.saturating_sub(2)).max(8);
     let x = area.x + area.width.saturating_sub(width) / 2;
@@ -50,10 +57,7 @@ pub fn draw_help(f: &mut Frame, area: Rect, theme: &Theme) {
         height,
     };
     f.render_widget(Clear, rect);
-    let block = Block::default()
-        .title(" Help ")
-        .borders(Borders::ALL)
-        .border_style(theme.accent);
+    let block = theme.pane_block(" Help ", true);
     f.render_widget(
         Paragraph::new(help_lines())
             .block(block)
@@ -62,7 +66,7 @@ pub fn draw_help(f: &mut Frame, area: Rect, theme: &Theme) {
     );
 }
 
-pub fn draw_quit(f: &mut Frame, area: Rect, theme: &Theme) {
+pub fn draw_quit(f: &mut Frame, area: Rect, theme: &Palette) {
     let width = 40u16.min(area.width.saturating_sub(4)).max(20);
     let height = 7u16.min(area.height.saturating_sub(2)).max(5);
     let x = area.x + area.width.saturating_sub(width) / 2;
@@ -81,12 +85,7 @@ pub fn draw_quit(f: &mut Frame, area: Rect, theme: &Theme) {
         Line::from("[Y] Yes    [N] No"),
     ];
     f.render_widget(
-        Paragraph::new(text).block(
-            Block::default()
-                .title(" Quit ")
-                .borders(Borders::ALL)
-                .border_style(theme.warning),
-        ),
+        Paragraph::new(text).block(theme.pane_block(" Quit ", false)),
         rect,
     );
 }
