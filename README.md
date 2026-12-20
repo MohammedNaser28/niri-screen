@@ -12,6 +12,14 @@ It can:
 
 The TUI and CLI are frontends over the same Core. Neither talks to `niri` or config files directly.
 
+## Installation
+
+```bash
+cargo install niri-display-manager
+```
+
+This installs the `ndm` binary to `~/.cargo/bin` (make sure it is in your `PATH`), then run `ndm` to open the TUI.
+
 ## Commands
 
 ```text
