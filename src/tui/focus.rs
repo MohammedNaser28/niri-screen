@@ -1,3 +1,11 @@
+/// Visual pane a [`Focus`] target belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pane {
+    Outputs,
+    Layout,
+    Settings,
+}
+
 /// Keyboard/mouse focus. Apply is three targets so Live/Save/Both are
 /// first-class, not a hidden chord.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +48,16 @@ impl Focus {
         Self::ALL[(i + Self::ALL.len() - 1) % Self::ALL.len()]
     }
 
+    /// The pane this target highlights: Outputs -> Displays,
+    /// Layout -> Layout, every field/apply target -> Settings.
+    pub fn pane(self) -> Pane {
+        match self {
+            Focus::Outputs => Pane::Outputs,
+            Focus::Layout => Pane::Layout,
+            _ => Pane::Settings,
+        }
+    }
+
     pub fn is_apply(self) -> bool {
         matches!(self, Focus::ApplyLive | Focus::ApplySave | Focus::ApplyBoth)
     }
@@ -65,6 +83,25 @@ impl Focus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pane_mapping_covers_all_targets() {
+        assert_eq!(Focus::Outputs.pane(), Pane::Outputs);
+        assert_eq!(Focus::Layout.pane(), Pane::Layout);
+        for f in [
+            Focus::Resolution,
+            Focus::Refresh,
+            Focus::Scale,
+            Focus::Position,
+            Focus::Transform,
+            Focus::Enable,
+            Focus::ApplyLive,
+            Focus::ApplySave,
+            Focus::ApplyBoth,
+        ] {
+            assert_eq!(f.pane(), Pane::Settings, "{f:?}");
+        }
+    }
 
     #[test]
     fn tab_cycle_visits_every_target_once() {

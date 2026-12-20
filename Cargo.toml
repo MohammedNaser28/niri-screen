@@ -1,6 +1,6 @@
 [package]
 name = "niri-display-manager"
-version = "0.1.0-beta.2"
+version = "1.0.0"
 edition = "2021"
 description = "Terminal-first Niri display manager (TUI and CLI)"
 license = "MIT"

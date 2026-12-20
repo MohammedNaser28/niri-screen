@@ -7,10 +7,11 @@
 //! [`ApplyMode`] selects Live (`niri msg output`), Persistent (ConfigStore +
 //! reload), or LiveAndPersistent (live first, then persist + reload).
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use std::collections::HashMap;
 
 use crate::config::{ConfigBackend, ConfigChange, ConfigStore, ConfigUpdate};
+use crate::domain::Position;
 use crate::domain::{
     find_layout_overlaps, format_layout_overlaps, pending_changes, validate_update, LayoutOverlap,
     Output, OutputSettings, OutputUpdate, PendingChange, ValidationError,
@@ -117,6 +118,24 @@ impl ApplyPendingReport {
     pub fn total_change_count(&self) -> usize {
         self.applied_change_count() + self.failed_change_count()
     }
+}
+
+/// A validated mirror stacking: `target` moves from `target_from` to
+/// `target_to` (the source's position). Pure plan, no side effects.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MirrorPlan {
+    pub source: String,
+    pub target: String,
+    pub target_from: Position,
+    pub target_to: Position,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum MirrorError {
+    #[error("cannot mirror '{0}' onto itself")]
+    SameOutput(String),
+    #[error("output '{0}' was not found")]
+    UnknownOutput(String),
 }
 
 #[derive(Debug)]
@@ -554,23 +573,44 @@ impl Core {
         self.apply_unchecked(name, update, mode)
     }
 
+    /// Validate and describe stacking `target` onto `source`, without
+    /// touching any backend. This is the pure planning step shared by
+    /// [`Self::apply_mirror`] and the `ndm mirror` CLI path: existing
+    /// outputs, source != target, and nothing else (no enabled check —
+    /// disabled outputs plan the same way they always have).
+    ///
+    /// Semantics (unchanged): the target takes the source's position
+    /// (stacking) and keeps its own mode and scale; overlap validation is
+    /// skipped. Niri may still reposition at runtime.
+    pub fn plan_mirror(&self, source: &str, target: &str) -> Result<MirrorPlan, MirrorError> {
+        if source == target {
+            return Err(MirrorError::SameOutput(source.to_string()));
+        }
+        let source_output = self
+            .get(source)
+            .ok_or_else(|| MirrorError::UnknownOutput(source.to_string()))?;
+        let target_output = self
+            .get(target)
+            .ok_or_else(|| MirrorError::UnknownOutput(target.to_string()))?;
+        Ok(MirrorPlan {
+            source: source.to_string(),
+            target: target.to_string(),
+            target_from: target_output.position,
+            target_to: source_output.position,
+        })
+    }
+
     /// Stack `target` onto `source`'s position so both show the same region.
     ///
     /// Same mode paths as [`Self::apply`], but overlap validation is
     /// skipped: stacking is the point. Note Niri may still reposition
     /// overlapping outputs at runtime.
     pub fn apply_mirror(&mut self, source: &str, target: &str, mode: ApplyMode) -> Result<()> {
-        if source == target {
-            bail!("cannot mirror '{source}' onto itself");
-        }
-        let position = self
-            .get(source)
-            .with_context(|| format!("output '{source}' was not found"))?
-            .position;
-        self.get(target)
-            .with_context(|| format!("output '{target}' was not found"))?;
+        let plan = self
+            .plan_mirror(source, target)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
         let update = OutputUpdate {
-            position: Some(position),
+            position: Some(plan.target_to),
             ..Default::default()
         };
         self.apply_unchecked(target, &update, mode)
@@ -902,6 +942,54 @@ mod tests {
         let (dir, store) = fixture_store(name, "simple");
         let core = Core::load(Box::new(backend), store).unwrap();
         (dir, core)
+    }
+
+    #[test]
+    fn plan_mirror_happy_path_stacks_target_on_source_position() {
+        let (_dir, core) = seeded_core("plan-mirror");
+        // seeded_core has a single output; add a second via a fresh core.
+        drop(core);
+        let backend = MockNiriBackend::new(vec![
+            test_output("eDP-1", true, 100),
+            test_output("HDMI-A-1", true, 2020),
+        ]);
+        let (_dir, store) = fixture_store("plan-mirror-2", "simple");
+        let core = Core::load(Box::new(backend), store).unwrap();
+        let plan = core.plan_mirror("eDP-1", "HDMI-A-1").unwrap();
+        assert_eq!(plan.source, "eDP-1");
+        assert_eq!(plan.target, "HDMI-A-1");
+        assert_eq!(plan.target_from, Position { x: 2020, y: 0 });
+        assert_eq!(plan.target_to, Position { x: 100, y: 0 });
+    }
+
+    #[test]
+    fn plan_mirror_rejects_same_output() {
+        let (_dir, core) = seeded_core("plan-mirror-same");
+        let err = core.plan_mirror("eDP-1", "eDP-1").unwrap_err();
+        assert_eq!(err, MirrorError::SameOutput("eDP-1".into()));
+        assert!(err.to_string().contains("onto itself"), "{err}");
+    }
+
+    #[test]
+    fn plan_mirror_rejects_unknown_source_or_target() {
+        let (_dir, core) = seeded_core("plan-mirror-unknown");
+        let err = core.plan_mirror("DP-9", "eDP-1").unwrap_err();
+        assert_eq!(err, MirrorError::UnknownOutput("DP-9".into()));
+        let err = core.plan_mirror("eDP-1", "DP-9").unwrap_err();
+        assert_eq!(err, MirrorError::UnknownOutput("DP-9".into()));
+    }
+
+    #[test]
+    fn plan_mirror_allows_disabled_outputs_as_today() {
+        // Current apply_mirror has no enabled check; planning keeps that.
+        let backend = MockNiriBackend::new(vec![
+            test_output("eDP-1", false, 0),
+            test_output("HDMI-A-1", false, 1920),
+        ]);
+        let (_dir, store) = fixture_store("plan-mirror-disabled", "simple");
+        let core = Core::load(Box::new(backend), store).unwrap();
+        let plan = core.plan_mirror("eDP-1", "HDMI-A-1").unwrap();
+        assert_eq!(plan.target_to, Position { x: 0, y: 0 });
     }
 
     #[test]

@@ -23,7 +23,8 @@ use crate::core::{ApplyMode, ApplyPendingReport, Core, StatusKind};
 use focus::Focus;
 use interact::Interaction;
 use layout::{classify, split_body, Fit};
-use theme::Theme;
+pub use theme::Palette;
+use theme::Role;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum InputMode {
@@ -59,13 +60,14 @@ pub struct App {
     interaction: Interaction,
     hovered: Option<String>,
     hits: Hits,
-    theme: Theme,
+    theme: Palette,
+    cell_aspect: f64,
     viewport: Option<Fit>,
     quit: bool,
 }
 
 impl App {
-    pub fn new(mut core: Core) -> Result<Self> {
+    pub fn new(mut core: Core, palette: Palette) -> Result<Self> {
         if core.outputs().is_empty() {
             anyhow::bail!("niri reported no outputs");
         }
@@ -81,7 +83,8 @@ impl App {
             interaction: Interaction::Idle,
             hovered: None,
             hits: Hits::default(),
-            theme: Theme::default_theme(),
+            theme: palette,
+            cell_aspect: 2.0,
             viewport: None,
             quit: false,
         })
@@ -139,6 +142,7 @@ impl App {
         execute!(stdout, EnterAlternateScreen)?;
         execute!(stdout, crossterm::event::EnableMouseCapture)?;
 
+        self.cell_aspect = canvas::detect_cell_aspect();
         let mut terminal = ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(stdout))?;
         let res = self.run_loop(&mut terminal);
         execute!(
@@ -161,7 +165,15 @@ impl App {
                 match event::read()? {
                     Event::Key(key) => self.handle_key(key)?,
                     Event::Mouse(mouse) => self.handle_mouse(mouse)?,
-                    Event::Resize(_, _) => {}
+                    Event::Resize(_, _) => {
+                        let aspect = canvas::detect_cell_aspect();
+                        if aspect != self.cell_aspect {
+                            self.cell_aspect = aspect;
+                            if !self.interaction.is_moving() {
+                                self.viewport = None;
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -195,58 +207,85 @@ impl App {
 
     fn draw_header(&self, f: &mut Frame, area: Rect) {
         let ver = env!("CARGO_PKG_VERSION");
-        let dirty = if self.core.is_dirty() {
-            let n = self.core.pending_change_count();
-            format!("  {n} pending")
+        let left = format!(" niri Display Manager  v{ver}");
+        let (status, style) = if self.interaction.is_mirroring() {
+            (
+                format!("{} mirror mode ", self.theme.glyph(theme::Glyph::Mirror)),
+                self.theme.style(Role::Accent),
+            )
+        } else if !self.core.layout_overlaps().is_empty() {
+            (
+                format!("{} overlap ", self.theme.glyph(theme::Glyph::Error)),
+                self.theme.style(Role::Error),
+            )
+        } else if self.core.is_dirty() {
+            (
+                format!(
+                    "{} {} pending ",
+                    self.theme.glyph(theme::Glyph::Dirty),
+                    self.core.pending_change_count()
+                ),
+                self.theme.style(Role::Pending),
+            )
         } else {
-            String::new()
+            (
+                "no pending changes ".to_string(),
+                self.theme.style(Role::Muted),
+            )
         };
-        let title = Line::from(vec![
-            Span::styled(" niri Display Manager ", self.theme.header),
-            Span::styled(format!("  v{ver}"), self.theme.muted),
-            Span::styled(dirty, self.theme.dirty),
+        let pad =
+            (area.width as usize).saturating_sub(left.chars().count() + status.chars().count());
+        let line = Line::from(vec![
+            Span::styled(" niri Display Manager ", self.theme.style(Role::Title)),
+            Span::styled(format!(" v{ver}"), self.theme.style(Role::Muted)),
+            Span::raw(" ".repeat(pad)),
+            Span::styled(status, style),
         ]);
-        f.render_widget(Paragraph::new(title), area);
+        f.render_widget(Paragraph::new(line), area);
     }
 
     fn draw_footer(&self, f: &mut Frame, area: Rect) {
-        let help = if let Some(m) = self.interaction.moving() {
-            let pos = self
-                .core
-                .draft()
-                .map(|d| format!("{}, {}", d.position.x, d.position.y))
-                .unwrap_or_else(|| "-".into());
-            Line::from(vec![
-                Span::styled(
-                    format!(" Moving {}  Position {}  ", m.output_name, pos),
-                    self.theme.warning,
-                ),
-                Span::raw("Enter finish  Esc cancel  Shift 10px  Ctrl 100px"),
-            ])
-        } else {
-            // Always name the keyboard-focus target: color alone is not
-            // enough to know where keypresses will go (arrows move the
-            // monitor on Layout/Position, but adjust the focused setting
-            // everywhere else).
-            let focus_text = match self.input_mode {
-                InputMode::None => format!("  Focus: {}", self.focus.name()),
-                InputMode::EditingScale => "  Editing scale (Enter confirm, Esc cancel)".into(),
-                InputMode::EditingX | InputMode::EditingY => {
-                    "  Editing position (Enter confirm, Esc cancel)".into()
+        use focus::Pane;
+        let focus_text = format!("Focus: {}", self.focus.name());
+        let left = match self.input_mode {
+            InputMode::EditingScale => "Editing scale  Enter confirm  Esc cancel".to_string(),
+            InputMode::EditingX | InputMode::EditingY => {
+                "Editing position  Enter confirm  Esc cancel".to_string()
+            }
+            InputMode::None => {
+                if self.interaction.is_mirroring() {
+                    "↑↓ pick target  L/S/B apply  Esc cancel".to_string()
+                } else if self.interaction.is_moving() {
+                    "←↑↓→ move  Shift ×10  Ctrl ×100  Enter place  Esc cancel".to_string()
+                } else {
+                    match self.focus.pane() {
+                        Pane::Outputs => {
+                            "↑↓ select  Tab field  m move  f fit  c mirror  L/S/B apply  ? help  q quit"
+                                .to_string()
+                        }
+                        Pane::Layout => {
+                            "←↑↓→ move  m move  f fit  Tab field  L/S/B apply  ? help  q quit"
+                                .to_string()
+                        }
+                        Pane::Settings => {
+                            "←→ change  Enter edit  Esc revert field  Tab next  L/S/B apply  ? help  q quit"
+                                .to_string()
+                        }
+                    }
                 }
-            };
-            Line::from(vec![
-                Span::raw(" Tab field  "),
-                Span::raw("m move  "),
-                Span::raw("f fit  "),
-                Span::raw("Drag  "),
-                Span::raw("L/S/B apply  "),
-                Span::raw("? help  "),
-                Span::raw("q quit"),
-                Span::styled(focus_text, self.theme.accent),
-            ])
+            }
         };
-        f.render_widget(Paragraph::new(help).style(self.theme.muted), area);
+        let pad = (area.width as usize)
+            .saturating_sub(left.chars().count() + focus_text.chars().count() + 2);
+        let line = Line::from(vec![
+            Span::raw(format!(" {left}")),
+            Span::raw(" ".repeat(pad)),
+            Span::styled(format!("{focus_text} "), self.theme.style(Role::Accent)),
+        ]);
+        f.render_widget(
+            Paragraph::new(line).style(self.theme.style(Role::Muted)),
+            area,
+        );
     }
 
     fn draw_body(&mut self, f: &mut Frame, area: Rect) {
@@ -255,12 +294,13 @@ impl App {
         self.hits.outputs = panes.outputs;
         self.hits.layout = panes.layout;
         self.hits.layout_inner = if panes.layout.width > 2 && panes.layout.height > 2 {
-            Rect {
+            let inner = Rect {
                 x: panes.layout.x.saturating_add(1),
                 y: panes.layout.y.saturating_add(1),
                 width: panes.layout.width.saturating_sub(2),
                 height: panes.layout.height.saturating_sub(2),
-            }
+            };
+            self.canvas_inner_rect(inner)
         } else {
             Rect::new(0, 0, 0, 0)
         };
@@ -404,17 +444,366 @@ mod focus_indicator_tests {
         }
         let core =
             Core::load(Box::new(backend), ConfigStore::new(dest.join("config.kdl"))).unwrap();
-        let mut app = App::new(core).unwrap();
+        let mut app = App::new(core, Palette::new(true, true)).unwrap();
         app.focus = Focus::Transform;
         let mut terminal = ratatui::Terminal::new(TestBackend::new(100, 30)).unwrap();
         terminal.draw(|f| app.draw(f)).unwrap();
         let text = buffer_text(terminal.backend().buffer());
         // Fixed-width gutter marks exactly the focused row, with no color needed.
-        assert_eq!(text.matches("> Transform").count(), 1, "{text}");
+        assert_eq!(text.matches("▸ Transform").count(), 1, "{text}");
         // Footer names the focus target so arrows are never a surprise.
         assert!(text.contains("Focus: Transform"), "{text}");
+        assert!(text.contains("←→ change"), "{text}");
+        // Header names the clean status on the right.
+        assert!(text.contains("no pending changes"), "{text}");
+        // Focused pane (Settings here) gets the double border.
+        assert!(
+            text.contains('╔'),
+            "settings pane not double-bordered:\n{text}"
+        );
         // Geometry is untouched: every other settings row keeps its gutter width.
         assert!(text.contains("  Resolution"), "{text}");
+    }
+}
+
+#[cfg(test)]
+mod mirror_tests {
+    use super::*;
+    use crate::config::ConfigStore;
+    use crate::domain::{MilliHz, Mode, Output, OutputName, Position, Scale, Transform};
+    use crate::niri::{MockNiriBackend, RuntimeCall};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::backend::TestBackend;
+
+    fn test_output(name: &str, x: i32) -> Output {
+        let mode = Mode {
+            width: 1920,
+            height: 1080,
+            refresh: MilliHz(144000),
+            preferred: true,
+        };
+        Output {
+            name: OutputName::from(name),
+            enabled: true,
+            modes: vec![mode],
+            current: Some(mode),
+            position: Position { x, y: 0 },
+            scale: Scale(1.0),
+            transform: Transform::Normal,
+            make: None,
+            model: None,
+        }
+    }
+
+    fn seeded(backend: MockNiriBackend) -> (MockNiriBackend, App) {
+        let probe = backend.clone();
+        let dest = std::env::temp_dir().join(format!(
+            "ndm-tui-mirror-{}-{:p}",
+            std::process::id(),
+            &backend as *const _
+        ));
+        std::fs::create_dir_all(&dest).unwrap();
+        let src = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("simple");
+        for entry in std::fs::read_dir(&src).unwrap() {
+            let entry = entry.unwrap();
+            std::fs::copy(entry.path(), dest.join(entry.file_name())).unwrap();
+        }
+        let core =
+            Core::load(Box::new(backend), ConfigStore::new(dest.join("config.kdl"))).unwrap();
+        (probe, App::new(core, Palette::new(true, true)).unwrap())
+    }
+
+    fn two_outputs() -> MockNiriBackend {
+        MockNiriBackend::new(vec![test_output("eDP-1", 0), test_output("HDMI-A-1", 1920)])
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn render(app: &mut App) -> String {
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(160, 50)).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let buf = terminal.backend().buffer();
+        let mut text = String::new();
+        for y in buf.area.y..buf.area.y + buf.area.height {
+            for x in buf.area.x..buf.area.x + buf.area.width {
+                text.push_str(buf[(x, y)].symbol());
+            }
+            text.push('\n');
+        }
+        text
+    }
+
+    #[test]
+    fn mirror_mode_renders_glyphs_header_panel_and_preview() {
+        let (_probe, mut app) = seeded(two_outputs());
+        app.handle_key(key(KeyCode::Char('c'))).unwrap();
+        assert!(app.interaction.is_mirroring());
+        let text = render(&mut app);
+        assert!(text.contains("Pick target"), "{text}");
+        assert!(text.contains("⧉ source"), "{text}");
+        assert!(text.contains("⧉ target"), "{text}");
+        assert!(text.contains("⧉ mirror mode"), "{text}");
+        assert!(text.contains("Target keeps its own mode"), "{text}");
+        assert!(text.contains("Overlap check skipped (stacking)"), "{text}");
+        assert!(
+            text.contains("niri may still reposition at runtime"),
+            "{text}"
+        );
+        assert!(
+            text.contains("⧉ HDMI-A-1 1920×1080"),
+            "preview label:\n{text}"
+        );
+        assert!(text.contains('┄'), "dashed preview rect:\n{text}");
+        assert!(
+            text.contains("0, 0 → 1920, 0") || text.contains("1920, 0 → 0, 0"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn mirror_live_key_sequence_records_exactly_apply_mirror_calls() {
+        let (probe, mut app) = seeded(two_outputs());
+        app.handle_key(key(KeyCode::Char('c'))).unwrap();
+        app.handle_key(key(KeyCode::Down)).unwrap();
+        app.handle_key(key(KeyCode::Char('L'))).unwrap();
+        assert!(
+            !app.interaction.is_mirroring(),
+            "success leaves mirror mode"
+        );
+        assert_eq!(
+            probe.calls(),
+            vec![RuntimeCall::SetPosition {
+                output: "HDMI-A-1".into(),
+                position: Position { x: 0, y: 0 },
+            }]
+        );
+        // Stacked on top of the source: no overlap refusal was raised.
+        assert_eq!(
+            app.core.get("HDMI-A-1").unwrap().position,
+            Position { x: 0, y: 0 }
+        );
+    }
+
+    #[test]
+    fn mirror_esc_makes_no_core_calls() {
+        let (probe, mut app) = seeded(two_outputs());
+        app.handle_key(key(KeyCode::Char('c'))).unwrap();
+        app.handle_key(key(KeyCode::Esc)).unwrap();
+        assert!(!app.interaction.is_mirroring());
+        assert!(probe.calls().is_empty(), "{:?}", probe.calls());
+        assert!(!app.quit);
+    }
+
+    #[test]
+    fn mirror_q_cancels_without_quit_prompt() {
+        let (probe, mut app) = seeded(two_outputs());
+        app.handle_key(key(KeyCode::Char('c'))).unwrap();
+        app.handle_key(key(KeyCode::Char('q'))).unwrap();
+        assert!(!app.interaction.is_mirroring());
+        assert!(!app.quit);
+        assert_eq!(app.overlay, Overlay::None);
+        assert!(probe.calls().is_empty());
+    }
+
+    #[test]
+    fn mirror_save_failure_after_live_reports_runtime_changed_not_saved() {
+        let (probe, mut app) = seeded(two_outputs().fail_reload());
+        app.handle_key(key(KeyCode::Char('c'))).unwrap();
+        app.handle_key(key(KeyCode::Char('B'))).unwrap();
+        assert!(
+            app.interaction.is_mirroring(),
+            "failure stays in mirror mode"
+        );
+        let (msg, kind) = app.core.status().unwrap();
+        assert!(msg.contains("configuration was not saved"), "{msg}");
+        assert_eq!(kind, StatusKind::Warning);
+        // Live step did happen before the save step failed.
+        assert!(probe
+            .calls()
+            .iter()
+            .any(|c| matches!(c, RuntimeCall::SetPosition { .. })));
+    }
+
+    #[test]
+    fn mirror_apply_keeps_existing_drafts() {
+        let (_probe, mut app) = seeded(two_outputs());
+        app.core.draft_mut().unwrap().scale = Scale(1.25);
+        app.core.recompute_dirty();
+        assert_eq!(app.core.pending_change_count(), 1);
+        app.handle_key(key(KeyCode::Char('c'))).unwrap();
+        app.handle_key(key(KeyCode::Char('L'))).unwrap();
+        assert!(!app.interaction.is_mirroring());
+        assert_eq!(
+            app.core.pending_change_count(),
+            1,
+            "pending scale draft must survive a mirror apply"
+        );
+        assert_eq!(app.core.draft().unwrap().scale, Scale(1.25));
+    }
+}
+
+#[cfg(test)]
+mod palette_render_tests {
+    use super::*;
+    use crate::config::ConfigStore;
+    use crate::domain::{MilliHz, Mode, Output, OutputName, Position, Scale, Transform};
+    use crate::niri::MockNiriBackend;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::backend::TestBackend;
+    use ratatui::style::{Color, Modifier};
+
+    fn test_output(name: &str, x: i32, enabled: bool) -> Output {
+        let mode = Mode {
+            width: 1920,
+            height: 1080,
+            refresh: MilliHz(144000),
+            preferred: true,
+        };
+        Output {
+            name: OutputName::from(name),
+            enabled,
+            modes: vec![mode],
+            current: enabled.then_some(mode),
+            position: Position { x, y: 0 },
+            scale: Scale(1.0),
+            transform: Transform::Normal,
+            make: None,
+            model: None,
+        }
+    }
+
+    fn render_with(palette: Palette, mutate: impl FnOnce(&mut Core)) -> ratatui::buffer::Buffer {
+        let backend = MockNiriBackend::new(vec![
+            test_output("eDP-1", 0, true),
+            test_output("HDMI-A-1", 1920, true),
+            test_output("DP-1", 3840, false),
+        ])
+        .with_focused("eDP-1");
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dest = std::env::temp_dir().join(format!("ndm-tui-pal-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dest).unwrap();
+        let src = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("simple");
+        for entry in std::fs::read_dir(&src).unwrap() {
+            let entry = entry.unwrap();
+            std::fs::copy(entry.path(), dest.join(entry.file_name())).unwrap();
+        }
+        let mut core =
+            Core::load(Box::new(backend), ConfigStore::new(dest.join("config.kdl"))).unwrap();
+        mutate(&mut core);
+        let mut app = App::new(core, palette).unwrap();
+        if palette.color && !palette.unicode {
+            // Exercise the mirror glyphs in ASCII mode too.
+            app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE))
+                .unwrap();
+        }
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(160, 50)).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    fn cells<'a>(
+        buf: &'a ratatui::buffer::Buffer,
+    ) -> impl Iterator<Item = &'a ratatui::buffer::Cell> + 'a {
+        let mut v = Vec::new();
+        for y in buf.area.y..buf.area.y + buf.area.height {
+            for x in buf.area.x..buf.area.x + buf.area.width {
+                v.push(&buf[(x, y)]);
+            }
+        }
+        v.into_iter()
+    }
+
+    fn text(buf: &ratatui::buffer::Buffer) -> String {
+        let mut t = String::new();
+        for y in buf.area.y..buf.area.y + buf.area.height {
+            for x in buf.area.x..buf.area.x + buf.area.width {
+                t.push_str(buf[(x, y)].symbol());
+            }
+            t.push('\n');
+        }
+        t
+    }
+
+    fn dirty_scale(core: &mut Core) {
+        core.draft_mut().unwrap().scale = Scale(1.25);
+        core.recompute_dirty();
+    }
+
+    fn overlapping(core: &mut Core) {
+        core.draft_mut().unwrap().position = Position { x: 1820, y: 0 };
+        core.recompute_dirty();
+    }
+
+    #[test]
+    fn color_on_focused_pane_cyan_dirty_yellow_overlap_red() {
+        let buf = render_with(Palette::new(true, true), dirty_scale);
+        assert!(
+            cells(&buf).any(|c| c.symbol() == "╔" && c.fg == Color::Cyan),
+            "focused pane border must be Cyan"
+        );
+        assert!(
+            cells(&buf).any(|c| c.symbol() == "~" && c.fg == Color::Yellow),
+            "dirty marker must be Yellow"
+        );
+        let buf = render_with(Palette::new(true, true), overlapping);
+        assert!(
+            cells(&buf).any(|c| c.symbol() == "∩" && c.fg == Color::Red),
+            "overlap strip must be Red"
+        );
+        assert!(
+            cells(&buf).any(|c| c.symbol() == "░" && c.fg == Color::Red),
+            "overlap hatch must be Red"
+        );
+    }
+
+    #[test]
+    fn color_off_no_color_anywhere_and_modifiers_carry_meaning() {
+        let buf = render_with(Palette::new(false, true), dirty_scale);
+        for c in cells(&buf) {
+            assert_eq!(c.fg, Color::Reset, "fg leaked: {c:?} {:?}", c.symbol());
+            assert_eq!(c.bg, Color::Reset, "bg leaked: {c:?} {:?}", c.symbol());
+        }
+        assert!(
+            cells(&buf)
+                .any(|c| c.symbol() == "▸"
+                    && c.modifier.contains(Modifier::BOLD | Modifier::UNDERLINED)),
+            "cursor glyph must be BOLD+UNDERLINED"
+        );
+        assert!(
+            cells(&buf).any(|c| c.symbol() == "~" && c.modifier.contains(Modifier::BOLD)),
+            "dirty markers must be BOLD"
+        );
+        let buf = render_with(Palette::new(false, true), overlapping);
+        assert!(
+            cells(&buf).any(|c| c.modifier.contains(Modifier::REVERSED)),
+            "error cells must be REVERSED without color"
+        );
+        assert!(
+            cells(&buf).any(|c| c.symbol() == "!" && c.modifier.contains(Modifier::REVERSED)),
+            "overlap strip must be REVERSED"
+        );
+    }
+
+    #[test]
+    fn unicode_off_uses_ascii_fallbacks_only() {
+        let buf = render_with(Palette::new(true, false), overlapping);
+        let t = text(&buf);
+        for ch in ['▸', '●', '○', '✓', '⧉', '░'] {
+            assert!(!t.contains(ch), "unicode {ch} leaked into ASCII render");
+        }
+        assert!(t.contains('>'), "ascii cursor gutter:\n{t}");
+        assert!(t.contains('o'), "ascii disabled marker:\n{t}");
+        assert!(t.contains("= source"), "ascii mirror source:\n{t}");
+        assert!(t.contains("= target"), "ascii mirror target:\n{t}");
     }
 }
 

@@ -13,6 +13,9 @@ pub enum Interaction {
     #[default]
     Idle,
     Moving(MoveSession),
+    /// Mirror picking: source is the output being cloned from,
+    /// `target_idx` the index (into Core outputs) currently picked.
+    Mirror(MirrorSession),
 }
 
 impl Interaction {
@@ -23,9 +26,33 @@ impl Interaction {
     pub fn moving(&self) -> Option<&MoveSession> {
         match self {
             Self::Moving(s) => Some(s),
-            Self::Idle => None,
+            Self::Idle | Self::Mirror(_) => None,
         }
     }
+
+    pub fn mirror(&self) -> Option<&MirrorSession> {
+        match self {
+            Self::Mirror(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub fn mirror_mut(&mut self) -> Option<&mut MirrorSession> {
+        match self {
+            Self::Mirror(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub fn is_mirroring(&self) -> bool {
+        matches!(self, Self::Mirror(_))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MirrorSession {
+    pub source: String,
+    pub target_idx: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -65,10 +92,14 @@ pub fn move_step(shift: bool, ctrl: bool) -> i32 {
     }
 }
 
-/// Convert a terminal-cell delta into world pixels using `fit.scale`.
+/// Convert a terminal-cell delta into world pixels, through the
+/// canvas `Projection` (the single world<->screen mapping): columns
+/// use `fit.scale`, rows use `fit.scale / fit.aspect`.
 pub fn world_delta_from_cell_delta(dcol: f64, drow: f64, fit: &Fit) -> (f64, f64) {
-    let s = fit.scale.max(1e-6);
-    (dcol / s, drow / s)
+    let projection = super::canvas::Projection::new(fit, ratatui::layout::Rect::new(0, 0, 1, 1));
+    let (x1, y1) = projection.to_world(dcol, drow);
+    let (x0, y0) = projection.to_world(0.0, 0.0);
+    (x1 - x0, y1 - y0)
 }
 
 /// Relative drag: `initial_position + world_delta(initial_mouse → current)`.
@@ -103,10 +134,8 @@ pub fn nudge_position(x: i32, y: i32, dx: i32, dy: i32, step: i32) -> (i32, i32)
 
 #[cfg(test)]
 mod tests {
-    use super::super::layout::{
-        cell_to_world_point, contains, fit_world, hit_test, world_point_to_cell, world_to_term,
-        WorldRect,
-    };
+    use super::super::canvas::Projection;
+    use super::super::layout::{contains, fit_world, WorldRect};
     use super::*;
     use ratatui::layout::Rect;
 
@@ -115,6 +144,7 @@ mod tests {
             origin_x: 0.0,
             origin_y: 0.0,
             scale: 1.0,
+            aspect: 1.0,
         }
     }
 
@@ -131,6 +161,7 @@ mod tests {
             origin_x: 0.0,
             origin_y: 0.0,
             scale: 0.5,
+            aspect: 1.0,
         };
         let (dx, dy) = world_delta_from_cell_delta(10.0, 0.0, &fit);
         assert!((dx - 20.0).abs() < 1e-9);
@@ -145,6 +176,7 @@ mod tests {
                 origin_x: 0.0,
                 origin_y: 0.0,
                 scale: 1.0,
+                aspect: 1.0,
             },
         );
         assert!((dx - 10.0).abs() < 1e-9);
@@ -155,6 +187,7 @@ mod tests {
                 origin_x: 0.0,
                 origin_y: 0.0,
                 scale: 2.0,
+                aspect: 1.0,
             },
         );
         assert!((dx - 5.0).abs() < 1e-9);
@@ -166,6 +199,7 @@ mod tests {
             origin_x: 7011.0,
             origin_y: 1373.0,
             scale: 0.01,
+            aspect: 1.0,
         };
         // 100 cells right at 0.01 → 10000 world, added to initial 500,-200
         assert_eq!(
@@ -200,6 +234,7 @@ mod tests {
             origin_x: 0.0,
             origin_y: 0.0,
             scale: 0.1,
+            aspect: 1.0,
         };
         // 3 cells / 0.1 = 30 world
         assert_eq!(drag_world_position(0, 0, 0, 0, 3, 0, &fit), (30, 0));
@@ -247,10 +282,12 @@ mod tests {
             origin_x: -200.0,
             origin_y: -50.0,
             scale: 0.05,
+            aspect: 1.0,
         };
+        let projection = Projection::new(&fit, inner);
         for (x, y) in [(0, 0), (-200, -50), (1720, 100), (10_000, 0)] {
-            let (c, r) = world_point_to_cell(x, y, fit, inner);
-            let (wx, wy) = cell_to_world_point(c, r, fit, inner);
+            let (c, r) = projection.to_screen(x, y);
+            let (wx, wy) = projection.to_world(c, r);
             assert!((wx - f64::from(x)).abs() < 1e-6, "{wx} vs {x}");
             assert!((wy - f64::from(y)).abs() < 1e-6, "{wy} vs {y}");
         }
@@ -270,14 +307,14 @@ mod tests {
             w: 100,
             h: 100,
         };
-        let fit0 = fit_world(&[a, b], 40, 10);
+        let fit0 = fit_world(&[a, b], 40, 10, 1.0);
         let moved = WorldRect {
             x: 5000,
             y: 0,
             w: 100,
             h: 100,
         };
-        let fit1 = fit_world(&[moved, b], 40, 10);
+        let fit1 = fit_world(&[moved, b], 40, 10, 1.0);
         assert_ne!(fit0.scale, fit1.scale);
         // Session keeps fit0 even though the live layout would refit.
         let session = MoveSession {
@@ -315,12 +352,13 @@ mod tests {
                 },
             ),
         ];
-        assert_eq!(hit_test(&items, 1, 1, fit, inner).as_deref(), Some("A"));
-        assert_eq!(hit_test(&items, 12, 1, fit, inner).as_deref(), Some("B"));
+        let projection = Projection::new(&fit, inner);
+        assert_eq!(projection.hit_test(&items, 1, 1).as_deref(), Some("A"));
+        assert_eq!(projection.hit_test(&items, 12, 1).as_deref(), Some("B"));
         // Overlap: later item wins (drawn on top).
-        assert_eq!(hit_test(&items, 7, 1, fit, inner).as_deref(), Some("B"));
-        assert!(hit_test(&items, 39, 19, fit, inner).is_none());
-        let ra = world_to_term(items[0].1, fit, inner);
+        assert_eq!(projection.hit_test(&items, 7, 1).as_deref(), Some("B"));
+        assert!(projection.hit_test(&items, 39, 19).is_none());
+        let ra = projection.rect_clipped(items[0].1).unwrap();
         assert!(contains(ra, ra.x, ra.y), "border is hittable");
     }
 
@@ -331,6 +369,7 @@ mod tests {
             origin_x: -100.0,
             origin_y: -50.0,
             scale: 1.0,
+            aspect: 1.0,
         };
         let items = [(
             "A",
@@ -341,8 +380,9 @@ mod tests {
                 h: 8,
             },
         )];
-        assert_eq!(hit_test(&items, 1, 1, fit, inner).as_deref(), Some("A"));
-        assert!(hit_test(&items, 30, 1, fit, inner).is_none());
+        let projection = Projection::new(&fit, inner);
+        assert_eq!(projection.hit_test(&items, 1, 1).as_deref(), Some("A"));
+        assert!(projection.hit_test(&items, 30, 1).is_none());
         let rot = [(
             "P",
             WorldRect {
@@ -353,18 +393,17 @@ mod tests {
             },
         )];
         let fit0 = fit_1();
-        let land = world_to_term(
-            WorldRect {
+        let projection = Projection::new(&fit0, inner);
+        let land = projection
+            .rect_clipped(WorldRect {
                 x: 0,
                 y: 0,
                 w: 16,
                 h: 8,
-            },
-            fit0,
-            inner,
-        );
-        let port = world_to_term(rot[0].1, fit0, inner);
+            })
+            .unwrap();
+        let port = projection.rect_clipped(rot[0].1).unwrap();
         assert!(port.height > land.height);
-        assert_eq!(hit_test(&rot, 2, 10, fit0, inner).as_deref(), Some("P"));
+        assert_eq!(projection.hit_test(&rot, 2, 10).as_deref(), Some("P"));
     }
 }
