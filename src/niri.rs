@@ -356,6 +356,7 @@ impl NiriBackend for RealNiriBackend {
             &[
                 "position".to_string(),
                 "set".to_string(),
+                "--".to_string(),
                 position.x.to_string(),
                 position.y.to_string(),
             ],
@@ -889,10 +890,42 @@ mod tests {
             vec![
                 vec!["msg", "output", "eDP-1", "mode", "1920x1080@144.000"],
                 vec!["msg", "output", "eDP-1", "scale", "1.25"],
-                vec!["msg", "output", "eDP-1", "position", "set", "100", "200"],
+                vec!["msg", "output", "eDP-1", "position", "set", "--", "100", "200",],
                 vec!["msg", "output", "eDP-1", "transform", "flipped-90"],
                 vec!["msg", "output", "HDMI-A-1", "off"],
                 vec!["msg", "output", "HDMI-A-1", "on"],
+            ]
+        );
+    }
+
+    #[test]
+    fn real_backend_position_args_include_separator_for_positive_and_negative_coords() {
+        use std::sync::{Arc, Mutex};
+        let log: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let log2 = log.clone();
+        let backend = RealNiriBackend::with_runner(move |args| {
+            log2.lock()
+                .unwrap()
+                .push(args.iter().map(|s| (*s).to_string()).collect());
+            use std::os::unix::process::ExitStatusExt;
+            Ok(ProcessOutput {
+                status: std::process::ExitStatus::from_raw(0),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            })
+        });
+        backend
+            .set_output_position("HDMI-A-1", Position { x: 2560, y: 0 })
+            .unwrap();
+        backend
+            .set_output_position("eDP-1", Position { x: -1920, y: -180 })
+            .unwrap();
+        let cmds = log.lock().unwrap().clone();
+        assert_eq!(
+            cmds,
+            vec![
+                vec!["msg", "output", "HDMI-A-1", "position", "set", "--", "2560", "0",],
+                vec!["msg", "output", "eDP-1", "position", "set", "--", "-1920", "-180",],
             ]
         );
     }

@@ -62,6 +62,48 @@ impl Focus {
         matches!(self, Focus::ApplyLive | Focus::ApplySave | Focus::ApplyBoth)
     }
 
+    /// Move one row down inside `Pane::Settings` (`Resolution` -> ... ->
+    /// `Enable` -> `ApplyLive`). Clamps on the Apply row; non-Settings
+    /// targets are returned unchanged.
+    pub fn settings_down(self) -> Self {
+        match self {
+            Focus::Resolution => Focus::Refresh,
+            Focus::Refresh => Focus::Scale,
+            Focus::Scale => Focus::Position,
+            Focus::Position => Focus::Transform,
+            Focus::Transform => Focus::Enable,
+            Focus::Enable => Focus::ApplyLive,
+            other => other,
+        }
+    }
+
+    /// Move one row up inside `Pane::Settings`. From any Apply button this
+    /// returns to `Enable`; clamps on `Resolution`; non-Settings targets are
+    /// returned unchanged.
+    pub fn settings_up(self) -> Self {
+        match self {
+            Focus::Refresh => Focus::Resolution,
+            Focus::Scale => Focus::Refresh,
+            Focus::Position => Focus::Scale,
+            Focus::Transform => Focus::Position,
+            Focus::Enable => Focus::Transform,
+            Focus::ApplyLive | Focus::ApplySave | Focus::ApplyBoth => Focus::Enable,
+            other => other,
+        }
+    }
+
+    /// Step horizontally across the three Apply buttons (`Live`, `Save`,
+    /// `Both`), wrapping within the Apply row. Non-Apply targets are
+    /// returned unchanged.
+    pub fn apply_step(self, dir: i32) -> Self {
+        const APPLY: [Focus; 3] = [Focus::ApplyLive, Focus::ApplySave, Focus::ApplyBoth];
+        let Some(idx) = APPLY.iter().position(|f| *f == self) else {
+            return self;
+        };
+        let next = (idx as i32 + dir).rem_euclid(APPLY.len() as i32) as usize;
+        APPLY[next]
+    }
+
     /// Short human-readable name for the footer focus readout.
     pub fn name(self) -> &'static str {
         match self {
@@ -132,5 +174,25 @@ mod tests {
         let names: HashSet<_> = Focus::ALL.iter().map(|f| f.name()).collect();
         assert_eq!(names.len(), Focus::ALL.len());
         assert!(names.iter().all(|n| !n.is_empty()));
+    }
+
+    #[test]
+    fn settings_vertical_navigation_and_apply_row_stepping() {
+        assert_eq!(Focus::Resolution.settings_up(), Focus::Resolution);
+        assert_eq!(Focus::Resolution.settings_down(), Focus::Refresh);
+        assert_eq!(Focus::Refresh.settings_down(), Focus::Scale);
+        assert_eq!(Focus::Scale.settings_down(), Focus::Position);
+        assert_eq!(Focus::Position.settings_down(), Focus::Transform);
+        assert_eq!(Focus::Transform.settings_down(), Focus::Enable);
+        assert_eq!(Focus::Enable.settings_down(), Focus::ApplyLive);
+        assert_eq!(Focus::ApplyLive.settings_down(), Focus::ApplyLive);
+        assert_eq!(Focus::ApplySave.settings_up(), Focus::Enable);
+        assert_eq!(Focus::ApplyBoth.settings_up(), Focus::Enable);
+
+        assert_eq!(Focus::ApplyLive.apply_step(1), Focus::ApplySave);
+        assert_eq!(Focus::ApplySave.apply_step(1), Focus::ApplyBoth);
+        assert_eq!(Focus::ApplyBoth.apply_step(1), Focus::ApplyLive);
+        assert_eq!(Focus::ApplyLive.apply_step(-1), Focus::ApplyBoth);
+        assert_eq!(Focus::Scale.apply_step(1), Focus::Scale);
     }
 }

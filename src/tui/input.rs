@@ -87,18 +87,30 @@ impl App {
             }
             KeyCode::Tab => self.focus = self.focus.next(),
             KeyCode::BackTab => self.focus = self.focus.prev(),
-            KeyCode::Char('m') => {
+            KeyCode::Char('m') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.begin_move(None);
             }
-            KeyCode::Char('c') => {
+            KeyCode::Char('c') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.begin_mirror();
             }
-            KeyCode::Char('l') | KeyCode::Char('L')
-                if !key.modifiers.contains(KeyModifiers::CONTROL) =>
-            {
+            KeyCode::Char('u') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.revert_selected_output();
+            }
+            KeyCode::Char('U') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.revert_all_outputs();
+            }
+            KeyCode::Char('e') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if self.focus == Focus::Outputs {
+                    self.toggle_enable();
+                }
+            }
+            KeyCode::Char(' ') => self.handle_space()?,
+            KeyCode::Char('L') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.apply(ApplyMode::Live);
             }
-            KeyCode::Char('b') | KeyCode::Char('B') => self.apply(ApplyMode::LiveAndPersistent),
+            KeyCode::Char('B') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.apply(ApplyMode::LiveAndPersistent);
+            }
             KeyCode::Char('s') | KeyCode::Char('S')
                 if key.modifiers.contains(KeyModifiers::CONTROL)
                     && key.modifiers.contains(KeyModifiers::SHIFT) =>
@@ -110,11 +122,23 @@ impl App {
             {
                 self.apply(ApplyMode::Persistent);
             }
-            KeyCode::Char('s') | KeyCode::Char('S') => self.apply(ApplyMode::Persistent),
-            KeyCode::Up | KeyCode::Char('k') => self.nudge(0, -1, key.modifiers),
-            KeyCode::Down | KeyCode::Char('j') => self.nudge(0, 1, key.modifiers),
-            KeyCode::Left | KeyCode::Char('h') => self.adjust(-1, key.modifiers),
+            KeyCode::Char('S') => self.apply(ApplyMode::Persistent),
+            KeyCode::Up => self.nudge(0, -1, key.modifiers),
+            KeyCode::Char('k') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.nudge(0, -1, key.modifiers);
+            }
+            KeyCode::Down => self.nudge(0, 1, key.modifiers),
+            KeyCode::Char('j') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.nudge(0, 1, key.modifiers);
+            }
+            KeyCode::Left => self.adjust(-1, key.modifiers),
+            KeyCode::Char('h') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.adjust(-1, key.modifiers);
+            }
             KeyCode::Right => self.adjust(1, key.modifiers),
+            KeyCode::Char('l') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.adjust(1, key.modifiers);
+            }
             KeyCode::Enter => self.activate()?,
             _ => {}
         }
@@ -399,6 +423,36 @@ impl App {
         self.core.recompute_dirty();
     }
 
+    fn revert_selected_output(&mut self) {
+        let name = self.current_output_name().to_string();
+        if self.core.revert_selected_draft() {
+            self.core
+                .set_status_kind(format!("Reverted {name}"), StatusKind::Info);
+        } else {
+            self.core
+                .set_status_kind("No changes to revert", StatusKind::Info);
+        }
+    }
+
+    fn revert_all_outputs(&mut self) {
+        if self.core.revert_all_drafts() {
+            self.core
+                .set_status_kind("Reverted all pending changes", StatusKind::Info);
+        } else {
+            self.core
+                .set_status_kind("No changes to revert", StatusKind::Info);
+        }
+    }
+
+    fn handle_space(&mut self) -> Result<()> {
+        match self.focus {
+            Focus::Outputs | Focus::Enable => self.toggle_enable(),
+            f if f.is_apply() => self.activate()?,
+            _ => {}
+        }
+        Ok(())
+    }
+
     fn nudge(&mut self, dx: i32, dy: i32, modifiers: KeyModifiers) {
         match self.focus {
             Focus::Outputs => {
@@ -411,25 +465,39 @@ impl App {
                     self.select_output(idx);
                 }
             }
-            Focus::Layout | Focus::Position => {
+            Focus::Layout => {
                 if !self.interaction.is_moving() {
                     self.begin_move(None);
                 }
                 self.nudge_while_moving(dx, dy, modifiers);
             }
-            Focus::Resolution if dy != 0 => self.cycle_resolution(dy),
-            Focus::Refresh if dy != 0 => self.cycle_refresh(dy),
-            Focus::Transform if dy != 0 => self.cycle_transform(dy),
-            Focus::Scale if dy != 0 => self.nudge_scale(if dy < 0 { 0.05 } else { -0.05 }),
-            Focus::Enable if dy != 0 || dx != 0 => self.toggle_enable(),
+            f if matches!(f.pane(), super::focus::Pane::Settings) => {
+                if dy < 0 {
+                    self.focus = self.focus.settings_up();
+                } else if dy > 0 {
+                    self.focus = self.focus.settings_down();
+                }
+            }
             _ => {}
         }
     }
 
     fn adjust(&mut self, dir: i32, modifiers: KeyModifiers) {
         match self.focus {
-            Focus::Layout | Focus::Position => {
+            Focus::Layout => {
                 self.nudge(dir, 0, modifiers);
+            }
+            Focus::Position => {
+                let step = move_step(
+                    modifiers.contains(KeyModifiers::SHIFT),
+                    modifiers.contains(KeyModifiers::CONTROL),
+                );
+                if let Some(d) = self.core.draft_mut() {
+                    let (x, y) = nudge_position(d.position.x, d.position.y, dir, 0, step);
+                    d.position.x = x;
+                    d.position.y = y;
+                }
+                self.core.recompute_dirty();
             }
             Focus::Resolution => self.cycle_resolution(dir),
             Focus::Refresh => self.cycle_refresh(dir),
@@ -444,11 +512,7 @@ impl App {
             }
             Focus::Enable => self.toggle_enable(),
             _ if self.focus.is_apply() => {
-                self.focus = if dir > 0 {
-                    self.focus.next()
-                } else {
-                    self.focus.prev()
-                };
+                self.focus = self.focus.apply_step(dir);
             }
             _ => {}
         }
@@ -458,11 +522,14 @@ impl App {
         let Some(cur) = self.core.draft().map(|d| d.scale.0) else {
             return;
         };
-        if let Ok(s) = validate_scale(cur + delta) {
+        // Round to 4 decimals so repeated +/- 0.05 steps return cleanly to
+        // exact observed values instead of drifting by IEEE-754 ULP noise.
+        let next = ((cur + delta) * 10_000.0).round() / 10_000.0;
+        if let Ok(s) = validate_scale(next) {
             if let Some(d) = self.core.draft_mut() {
                 d.scale = s;
-                self.core.mark_dirty();
             }
+            self.core.recompute_dirty();
         }
     }
 
@@ -481,12 +548,16 @@ impl App {
         let len = res.len() as i32;
         let next = (idx as i32 + dir).rem_euclid(len) as usize;
         let (w, h) = res[next];
-        let prefer = cur.map(|m| m.refresh);
+        let prefer = output
+            .current
+            .filter(|m| (m.width, m.height) == (w, h))
+            .or(cur)
+            .map(|m| m.refresh);
         if let Some(mode) = select_mode(&output.modes, w, h, prefer) {
             if let Some(d) = self.core.draft_mut() {
                 d.mode = Some(mode);
-                self.core.mark_dirty();
             }
+            self.core.recompute_dirty();
         }
     }
 
@@ -510,8 +581,8 @@ impl App {
         let next = (idx as i32 + dir).rem_euclid(len) as usize;
         if let Some(d) = self.core.draft_mut() {
             d.mode = Some(rates[next]);
-            self.core.mark_dirty();
         }
+        self.core.recompute_dirty();
     }
 
     fn cycle_transform(&mut self, dir: i32) {
@@ -527,19 +598,48 @@ impl App {
         let next = (idx as i32 + dir).rem_euclid(len) as usize;
         if let Some(d) = self.core.draft_mut() {
             d.transform = crate::domain::Transform::ALL[next];
-            self.core.mark_dirty();
         }
+        self.core.recompute_dirty();
     }
 
     fn toggle_enable(&mut self) {
-        if let Some(d) = self.core.draft_mut() {
-            d.enabled = !d.enabled;
-            self.core.mark_dirty();
+        let Some(name) = self.core.selected_name().map(str::to_string) else {
+            return;
+        };
+        let Some(cur_enabled) = self.core.draft().map(|d| d.enabled) else {
+            return;
+        };
+        let new_enabled = !cur_enabled;
+        if !new_enabled {
+            let effective: Vec<crate::domain::Output> = self
+                .core
+                .outputs()
+                .iter()
+                .map(|o| {
+                    let mut copy = o.clone();
+                    if let Some(draft) = self.core.draft_for(o.name.as_str()) {
+                        copy.enabled = draft.enabled;
+                    }
+                    copy
+                })
+                .collect();
+            if let Err(err) =
+                crate::domain::ensure_not_disabling_last_output(&effective, &name, false)
+            {
+                self.core
+                    .set_status_kind(err.to_string(), StatusKind::Error);
+                return;
+            }
         }
+        if let Some(d) = self.core.draft_mut() {
+            d.enabled = new_enabled;
+        }
+        self.core.recompute_dirty();
     }
 
     fn activate(&mut self) -> Result<()> {
         match self.focus {
+            Focus::Outputs => self.focus = Focus::Resolution,
             Focus::Layout => self.begin_move(None),
             Focus::Enable => self.toggle_enable(),
             Focus::Scale => {
@@ -560,7 +660,6 @@ impl App {
             Focus::Resolution => self.cycle_resolution(1),
             Focus::Refresh => self.cycle_refresh(1),
             Focus::Transform => self.cycle_transform(1),
-            _ => {}
         }
         Ok(())
     }
@@ -575,8 +674,8 @@ impl App {
                             if let Ok(s) = validate_scale(v) {
                                 if let Some(d) = self.core.draft_mut() {
                                     d.scale = s;
-                                    self.core.mark_dirty();
                                 }
+                                self.core.recompute_dirty();
                             }
                         }
                         self.input_mode = InputMode::None;
@@ -585,8 +684,8 @@ impl App {
                         if let Ok(v) = val.parse::<i32>() {
                             if let Some(d) = self.core.draft_mut() {
                                 d.position.x = v;
-                                self.core.mark_dirty();
                             }
+                            self.core.recompute_dirty();
                         }
                         if let Some(s) = self.core.draft() {
                             self.edit_buffer = s.position.y.to_string();
@@ -597,8 +696,8 @@ impl App {
                         if let Ok(v) = val.parse::<i32>() {
                             if let Some(d) = self.core.draft_mut() {
                                 d.position.y = v;
-                                self.core.mark_dirty();
                             }
+                            self.core.recompute_dirty();
                         }
                         self.input_mode = InputMode::None;
                     }
@@ -712,30 +811,59 @@ impl App {
             {
                 self.complete_move();
             }
-            MouseEventKind::ScrollUp
-                if contains(self.hits.outputs, col, row) && !self.interaction.is_moving() =>
-            {
-                if self.interaction.is_mirroring() {
-                    self.mirror_cycle(-1);
-                } else {
-                    let idx = self.selected_idx().saturating_sub(1);
-                    self.select_output(idx);
+            MouseEventKind::ScrollUp if !self.interaction.is_moving() => {
+                if contains(self.hits.outputs, col, row) {
+                    if self.interaction.is_mirroring() {
+                        self.mirror_cycle(-1);
+                    } else {
+                        let idx = self.selected_idx().saturating_sub(1);
+                        self.select_output(idx);
+                    }
+                } else if !self.interaction.is_mirroring() && self.input_mode == InputMode::None {
+                    self.scroll_settings_field(col, row, 1);
                 }
             }
-            MouseEventKind::ScrollDown
-                if contains(self.hits.outputs, col, row) && !self.interaction.is_moving() =>
-            {
-                if self.interaction.is_mirroring() {
-                    self.mirror_cycle(1);
-                } else {
-                    let max = self.core.outputs().len().saturating_sub(1);
-                    let idx = self.selected_idx().saturating_add(1).min(max);
-                    self.select_output(idx);
+            MouseEventKind::ScrollDown if !self.interaction.is_moving() => {
+                if contains(self.hits.outputs, col, row) {
+                    if self.interaction.is_mirroring() {
+                        self.mirror_cycle(1);
+                    } else {
+                        let max = self.core.outputs().len().saturating_sub(1);
+                        let idx = self.selected_idx().saturating_add(1).min(max);
+                        self.select_output(idx);
+                    }
+                } else if !self.interaction.is_mirroring() && self.input_mode == InputMode::None {
+                    self.scroll_settings_field(col, row, -1);
                 }
             }
             _ => {}
         }
         Ok(())
+    }
+
+    fn scroll_settings_field(&mut self, col: u16, row: u16, dir: i32) {
+        let Some(field) = self.hit_settings_field(col, row) else {
+            return;
+        };
+        match field {
+            Focus::Resolution => {
+                self.focus = field;
+                self.cycle_resolution(dir);
+            }
+            Focus::Refresh => {
+                self.focus = field;
+                self.cycle_refresh(dir);
+            }
+            Focus::Scale => {
+                self.focus = field;
+                self.nudge_scale(0.05 * f64::from(dir));
+            }
+            Focus::Transform => {
+                self.focus = field;
+                self.cycle_transform(dir);
+            }
+            _ => {}
+        }
     }
 
     /// Mouse in mirror mode: Apply buttons apply; clicking an output row

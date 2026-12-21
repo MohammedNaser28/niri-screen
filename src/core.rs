@@ -392,8 +392,41 @@ impl Core {
         self.state.dirty
     }
 
+    pub fn has_pending_changes(&self) -> bool {
+        self.is_dirty()
+    }
+
     pub fn mark_dirty(&mut self) {
         self.state.dirty = true;
+    }
+
+    /// Discard pending draft edits for the currently selected output only,
+    /// leaving any parked edits on other outputs intact. Returns true when
+    /// the selected output had changes that were reverted.
+    pub fn revert_selected_draft(&mut self) -> bool {
+        let Some(output) = self.selected().cloned() else {
+            return false;
+        };
+        let observed = OutputSettings::from_observed(&output);
+        let changed = self.state.draft.as_ref().is_some_and(|d| d != &observed);
+        if !changed {
+            return false;
+        }
+        self.state.draft = Some(observed);
+        self.recompute_dirty();
+        true
+    }
+
+    /// Discard all pending draft edits across every output. Returns true when
+    /// at least one output had pending changes that were reverted.
+    pub fn revert_all_drafts(&mut self) -> bool {
+        let had_changes = self.is_dirty() || self.pending_change_count() > 0;
+        self.state.pending.clear();
+        if let Some(output) = self.selected().cloned() {
+            self.state.draft = Some(OutputSettings::from_observed(&output));
+        }
+        self.recompute_dirty();
+        had_changes
     }
 
     /// Recompute dirty from the selected draft, parked pending edits, and

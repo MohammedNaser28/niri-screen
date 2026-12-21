@@ -23,8 +23,8 @@ use crate::core::{ApplyMode, ApplyPendingReport, Core, StatusKind};
 use focus::Focus;
 use interact::Interaction;
 use layout::{classify, split_body, Fit};
-pub use theme::{ColorChoice, Palette, PaletteKind};
 use theme::Role;
+pub use theme::{ColorChoice, Palette, PaletteKind};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum InputMode {
@@ -274,15 +274,19 @@ impl App {
                 } else {
                     match self.focus.pane() {
                         Pane::Outputs => {
-                            "↑↓ select  Tab field  m move  f fit  c mirror  L/S/B apply  ? help  q quit"
+                            "↑↓/jk select  Space/e toggle  Enter settings  m move  c mirror  u/U revert  L/S/B apply  ? help"
                                 .to_string()
                         }
                         Pane::Layout => {
-                            "←↑↓→ move  m move  f fit  Tab field  L/S/B apply  ? help  q quit"
+                            "←↑↓→/hjkl move  f fit  Tab pane  u/U revert  L/S/B apply  ? help  q quit"
+                                .to_string()
+                        }
+                        Pane::Settings if self.focus.is_apply() => {
+                            "←→/hl pick  ↑/k back  Enter/Space apply  u/U revert  ? help  q quit"
                                 .to_string()
                         }
                         Pane::Settings => {
-                            "←→ change  Enter edit  Esc revert field  Tab next  L/S/B apply  ? help  q quit"
+                            "↑↓/jk row  ←→ change (h/l)  Enter edit  Esc/u/U revert  L/S/B apply  ? help"
                                 .to_string()
                         }
                     }
@@ -895,5 +899,363 @@ mod apply_report_tests {
         assert!(msg.contains("eDP-1"), "{msg}");
         assert!(msg.contains("HDMI-A-1"), "{msg}");
         assert_eq!(kind, StatusKind::Warning);
+    }
+}
+
+#[cfg(test)]
+mod ergonomics_tests {
+    use super::*;
+    use crate::config::ConfigStore;
+    use crate::domain::{MilliHz, Mode, Output, OutputName, Position, Scale, Transform};
+    use crate::niri::{MockNiriBackend, RuntimeCall};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+    use ratatui::backend::TestBackend;
+
+    fn multi_mode_output(name: &str, x: i32, enabled: bool) -> Output {
+        let m1 = Mode {
+            width: 1920,
+            height: 1080,
+            refresh: MilliHz(144000),
+            preferred: true,
+        };
+        let m2 = Mode {
+            width: 1920,
+            height: 1080,
+            refresh: MilliHz(60000),
+            preferred: false,
+        };
+        let m3 = Mode {
+            width: 1280,
+            height: 720,
+            refresh: MilliHz(60000),
+            preferred: false,
+        };
+        Output {
+            name: OutputName::from(name),
+            enabled,
+            modes: vec![m1, m2, m3],
+            current: enabled.then_some(m1),
+            position: Position { x, y: 0 },
+            scale: Scale(1.0),
+            transform: Transform::Normal,
+            make: None,
+            model: None,
+        }
+    }
+
+    fn seeded(tag: &str, outputs: Vec<Output>) -> (MockNiriBackend, App) {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let backend = MockNiriBackend::new(outputs);
+        let probe = backend.clone();
+        let dest =
+            std::env::temp_dir().join(format!("ndm-tui-ergo-{}-{}-{tag}", std::process::id(), n));
+        std::fs::create_dir_all(&dest).unwrap();
+        let src = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("simple");
+        for entry in std::fs::read_dir(&src).unwrap() {
+            let entry = entry.unwrap();
+            std::fs::copy(entry.path(), dest.join(entry.file_name())).unwrap();
+        }
+        let core =
+            Core::load(Box::new(backend), ConfigStore::new(dest.join("config.kdl"))).unwrap();
+        (probe, App::new(core, Palette::new(true, true)).unwrap())
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn key_mod(code: KeyCode, mods: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, mods)
+    }
+
+    #[test]
+    fn lowercase_l_adjusts_settings_and_does_not_apply_live() {
+        let (probe, mut app) = seeded(
+            "lower-l",
+            vec![
+                multi_mode_output("eDP-1", 0, true),
+                multi_mode_output("HDMI-A-1", 1920, true),
+            ],
+        );
+        app.focus = Focus::Scale;
+        app.handle_key(key(KeyCode::Char('l'))).unwrap();
+        assert_eq!(app.core.draft().unwrap().scale, Scale(1.05));
+        assert!(probe.calls().is_empty(), "l must not trigger live apply");
+
+        app.handle_key(key(KeyCode::Char('h'))).unwrap();
+        assert_eq!(app.core.draft().unwrap().scale, Scale(1.0));
+        assert!(!app.core.has_pending_changes());
+
+        app.focus = Focus::Transform;
+        app.handle_key(key(KeyCode::Char('l'))).unwrap();
+        assert_eq!(app.core.draft().unwrap().transform, Transform::R90);
+        assert!(probe.calls().is_empty());
+
+        // Lowercase s and b also must not trigger Save or Both globally.
+        app.handle_key(key(KeyCode::Char('s'))).unwrap();
+        app.handle_key(key(KeyCode::Char('b'))).unwrap();
+        assert!(probe.calls().is_empty());
+        assert_eq!(probe.reload_count(), 0);
+    }
+
+    #[test]
+    fn uppercase_l_still_triggers_live_apply() {
+        let (probe, mut app) = seeded("upper-l", vec![multi_mode_output("eDP-1", 0, true)]);
+        app.focus = Focus::Scale;
+        app.handle_key(key(KeyCode::Char('l'))).unwrap();
+        assert_eq!(app.core.draft().unwrap().scale, Scale(1.05));
+        assert!(probe.calls().is_empty());
+
+        app.handle_key(key_mod(KeyCode::Char('L'), KeyModifiers::SHIFT))
+            .unwrap();
+        assert_eq!(
+            probe.calls(),
+            vec![RuntimeCall::SetScale {
+                output: "eDP-1".into(),
+                scale: Scale(1.05),
+            }]
+        );
+        assert!(!app.core.has_pending_changes());
+    }
+
+    #[test]
+    fn jk_and_arrows_navigate_settings_rows_without_mutating_values() {
+        let (_probe, mut app) = seeded("nav-settings", vec![multi_mode_output("eDP-1", 0, true)]);
+        // Enter on Outputs jumps into Settings (Resolution).
+        assert_eq!(app.focus, Focus::Outputs);
+        app.handle_key(key(KeyCode::Enter)).unwrap();
+        assert_eq!(app.focus, Focus::Resolution);
+
+        let before = app.core.draft().unwrap().clone();
+        let expected_down = [
+            Focus::Refresh,
+            Focus::Scale,
+            Focus::Position,
+            Focus::Transform,
+            Focus::Enable,
+            Focus::ApplyLive,
+            Focus::ApplyLive,
+        ];
+        for (i, want) in expected_down.into_iter().enumerate() {
+            let code = if i % 2 == 0 {
+                KeyCode::Char('j')
+            } else {
+                KeyCode::Down
+            };
+            app.handle_key(key(code)).unwrap();
+            assert_eq!(app.focus, want, "step {i}");
+        }
+        assert_eq!(app.core.draft().unwrap(), &before);
+        assert!(!app.core.has_pending_changes());
+
+        // Horizontal movement switches between Apply buttons; up returns to Enable.
+        app.handle_key(key(KeyCode::Char('l'))).unwrap();
+        assert_eq!(app.focus, Focus::ApplySave);
+        app.handle_key(key(KeyCode::Right)).unwrap();
+        assert_eq!(app.focus, Focus::ApplyBoth);
+        app.handle_key(key(KeyCode::Char('h'))).unwrap();
+        assert_eq!(app.focus, Focus::ApplySave);
+        app.handle_key(key(KeyCode::Char('k'))).unwrap();
+        assert_eq!(app.focus, Focus::Enable);
+        app.handle_key(key(KeyCode::Up)).unwrap();
+        assert_eq!(app.focus, Focus::Transform);
+        assert_eq!(app.core.draft().unwrap(), &before);
+    }
+
+    #[test]
+    fn cycling_settings_back_to_observed_clears_dirty_and_allows_clean_quit() {
+        let (_probe, mut app) = seeded(
+            "dirty-clear",
+            vec![
+                multi_mode_output("eDP-1", 0, true),
+                multi_mode_output("HDMI-A-1", 1920, true),
+            ],
+        );
+
+        // Transform forward then back.
+        app.focus = Focus::Transform;
+        app.handle_key(key(KeyCode::Right)).unwrap();
+        assert!(app.core.has_pending_changes());
+        app.handle_key(key(KeyCode::Left)).unwrap();
+        assert!(!app.core.has_pending_changes());
+
+        // Scale stepped up 3x (+0.05) then back 3x (-0.05) — no float drift.
+        app.focus = Focus::Scale;
+        for _ in 0..3 {
+            app.handle_key(key(KeyCode::Char('l'))).unwrap();
+        }
+        assert!(app.core.has_pending_changes());
+        for _ in 0..3 {
+            app.handle_key(key(KeyCode::Char('h'))).unwrap();
+        }
+        assert!(!app.core.has_pending_changes());
+
+        // Resolution forward then back.
+        app.focus = Focus::Resolution;
+        app.handle_key(key(KeyCode::Right)).unwrap();
+        assert!(app.core.has_pending_changes());
+        app.handle_key(key(KeyCode::Left)).unwrap();
+        assert!(!app.core.has_pending_changes());
+
+        // Refresh forward then back.
+        app.focus = Focus::Refresh;
+        app.handle_key(key(KeyCode::Right)).unwrap();
+        assert!(app.core.has_pending_changes());
+        app.handle_key(key(KeyCode::Left)).unwrap();
+        assert!(!app.core.has_pending_changes());
+
+        // Enable toggled off then back on.
+        app.focus = Focus::Enable;
+        app.handle_key(key(KeyCode::Char(' '))).unwrap();
+        assert!(app.core.has_pending_changes());
+        app.handle_key(key(KeyCode::Char(' '))).unwrap();
+        assert!(!app.core.has_pending_changes());
+
+        // Clean quit: q exits immediately without QuitConfirm overlay.
+        app.handle_key(key(KeyCode::Char('q'))).unwrap();
+        assert!(app.quit);
+        assert_eq!(app.overlay, Overlay::None);
+    }
+
+    #[test]
+    fn space_and_e_on_outputs_toggle_enable_with_last_output_guard() {
+        let (_probe, mut app) = seeded(
+            "toggle-outputs",
+            vec![
+                multi_mode_output("eDP-1", 0, true),
+                multi_mode_output("HDMI-A-1", 1920, true),
+            ],
+        );
+        assert_eq!(app.focus, Focus::Outputs);
+        assert_eq!(app.core.selected_name(), Some("eDP-1"));
+
+        // Disable eDP-1 via Space (HDMI-A-1 is still enabled).
+        app.handle_key(key(KeyCode::Char(' '))).unwrap();
+        assert!(!app.core.draft().unwrap().enabled);
+        assert!(app.core.has_pending_changes());
+
+        // Select HDMI-A-1 and try disabling it via 'e': must be refused because
+        // eDP-1 is already disabled in draft.
+        app.handle_key(key(KeyCode::Down)).unwrap();
+        assert_eq!(app.core.selected_name(), Some("HDMI-A-1"));
+        app.handle_key(key(KeyCode::Char('e'))).unwrap();
+        assert!(
+            app.core.draft().unwrap().enabled,
+            "cannot disable last enabled output"
+        );
+        let (msg, kind) = app.core.status().unwrap();
+        assert!(msg.contains("last enabled output"), "{msg}");
+        assert_eq!(kind, StatusKind::Error);
+
+        // Re-enable eDP-1 via Space returns to clean state.
+        app.handle_key(key(KeyCode::Up)).unwrap();
+        app.handle_key(key(KeyCode::Char(' '))).unwrap();
+        assert!(app.core.draft().unwrap().enabled);
+        assert!(!app.core.has_pending_changes());
+    }
+
+    #[test]
+    fn u_reverts_selected_output_only_and_upper_u_reverts_all() {
+        let (_probe, mut app) = seeded(
+            "revert-u",
+            vec![
+                multi_mode_output("eDP-1", 0, true),
+                multi_mode_output("HDMI-A-1", 1920, true),
+            ],
+        );
+        // Edit eDP-1 scale.
+        app.focus = Focus::Scale;
+        app.handle_key(key(KeyCode::Char('l'))).unwrap();
+        assert_eq!(app.core.draft().unwrap().scale, Scale(1.05));
+
+        // Switch to HDMI-A-1 and edit transform.
+        app.focus = Focus::Outputs;
+        app.handle_key(key(KeyCode::Down)).unwrap();
+        app.focus = Focus::Transform;
+        app.handle_key(key(KeyCode::Char('l'))).unwrap();
+        assert_eq!(app.core.pending_change_count(), 2);
+
+        // Lowercase 'u' reverts only HDMI-A-1, preserving eDP-1's parked draft.
+        app.handle_key(key(KeyCode::Char('u'))).unwrap();
+        assert_eq!(app.core.draft().unwrap().transform, Transform::Normal);
+        assert_eq!(app.core.draft_for("eDP-1").unwrap().scale, Scale(1.05));
+        assert_eq!(app.core.pending_change_count(), 1);
+        let (msg, kind) = app.core.status().unwrap();
+        assert_eq!(msg, "Reverted HDMI-A-1");
+        assert_eq!(kind, StatusKind::Info);
+
+        // Calling 'u' again on clean HDMI-A-1 reports no changes.
+        app.handle_key(key(KeyCode::Char('u'))).unwrap();
+        assert_eq!(app.core.status().unwrap().0, "No changes to revert");
+
+        // Re-edit HDMI-A-1, then uppercase 'U' reverts both outputs.
+        app.handle_key(key(KeyCode::Char('l'))).unwrap();
+        assert_eq!(app.core.pending_change_count(), 2);
+        app.handle_key(key_mod(KeyCode::Char('U'), KeyModifiers::SHIFT))
+            .unwrap();
+        assert!(!app.core.has_pending_changes());
+        assert_eq!(app.core.pending_change_count(), 0);
+        assert_eq!(app.core.draft_for("eDP-1"), None);
+        let (msg, kind) = app.core.status().unwrap();
+        assert_eq!(msg, "Reverted all pending changes");
+        assert_eq!(kind, StatusKind::Info);
+    }
+
+    #[test]
+    fn mouse_wheel_over_settings_field_adjusts_value_and_recomputes_dirty() {
+        let (_probe, mut app) = seeded("wheel-settings", vec![multi_mode_output("eDP-1", 0, true)]);
+        // Draw once so hit rects for Settings fields are populated.
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(140, 40)).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+
+        let scale_rect = app
+            .hits
+            .fields
+            .iter()
+            .find(|(f, _)| *f == Focus::Scale)
+            .map(|(_, r)| *r)
+            .expect("Scale hit rect");
+        let scroll_up = MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: scale_rect.x + 1,
+            row: scale_rect.y,
+            modifiers: KeyModifiers::NONE,
+        };
+        let scroll_down = MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: scale_rect.x + 1,
+            row: scale_rect.y,
+            modifiers: KeyModifiers::NONE,
+        };
+
+        app.handle_mouse(scroll_up).unwrap();
+        assert_eq!(app.core.draft().unwrap().scale, Scale(1.05));
+        assert!(app.core.has_pending_changes());
+
+        app.handle_mouse(scroll_down).unwrap();
+        assert_eq!(app.core.draft().unwrap().scale, Scale(1.0));
+        assert!(!app.core.has_pending_changes());
+
+        // Also check Transform wheel step.
+        let tf_rect = app
+            .hits
+            .fields
+            .iter()
+            .find(|(f, _)| *f == Focus::Transform)
+            .map(|(_, r)| *r)
+            .expect("Transform hit rect");
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: tf_rect.x + 1,
+            row: tf_rect.y,
+            modifiers: KeyModifiers::NONE,
+        })
+        .unwrap();
+        assert_eq!(app.core.draft().unwrap().transform, Transform::R90);
+        assert!(app.core.has_pending_changes());
     }
 }
