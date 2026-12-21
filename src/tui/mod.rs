@@ -212,7 +212,7 @@ impl App {
 
     fn draw_header(&self, f: &mut Frame, area: Rect) {
         let ver = env!("CARGO_PKG_VERSION");
-        let left = format!(" niri Display Manager  v{ver}");
+        let left = format!(" niri-screen  v{ver}");
         // Mirror mode replaces the whole status; overlap and pending
         // otherwise compose side by side (each in its own role color).
         let (status_spans, status_len): (Vec<Span<'static>>, usize) =
@@ -249,7 +249,7 @@ impl App {
             };
         let pad = (area.width as usize).saturating_sub(left.chars().count() + status_len);
         let mut spans = vec![
-            Span::styled(" niri Display Manager ", self.theme.style(Role::Title)),
+            Span::styled(" niri-screen ", self.theme.style(Role::Title)),
             Span::styled(format!(" v{ver}"), self.theme.style(Role::Muted)),
             Span::raw(" ".repeat(pad)),
         ];
@@ -450,7 +450,7 @@ mod focus_indicator_tests {
     fn focused_settings_row_and_footer_name_the_focus_target() {
         let backend =
             MockNiriBackend::new(vec![test_output("eDP-1", 0), test_output("HDMI-A-1", 1920)]);
-        let dest = std::env::temp_dir().join(format!("ndm-focus-{}-readout", std::process::id()));
+        let dest = std::env::temp_dir().join(format!("nscr-focus-{}-readout", std::process::id()));
         std::fs::create_dir_all(&dest).unwrap();
         let src = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("tests")
@@ -516,7 +516,7 @@ mod mirror_tests {
     fn seeded(backend: MockNiriBackend) -> (MockNiriBackend, App) {
         let probe = backend.clone();
         let dest = std::env::temp_dir().join(format!(
-            "ndm-tui-mirror-{}-{:p}",
+            "nscr-tui-mirror-{}-{:p}",
             std::process::id(),
             &backend as *const _
         ));
@@ -686,7 +686,7 @@ mod palette_render_tests {
         .with_focused("eDP-1");
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let dest = std::env::temp_dir().join(format!("ndm-tui-pal-{}-{n}", std::process::id()));
+        let dest = std::env::temp_dir().join(format!("nscr-tui-pal-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&dest).unwrap();
         let src = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("tests")
@@ -936,7 +936,7 @@ mod ergonomics_tests {
         let backend = MockNiriBackend::new(outputs);
         let probe = backend.clone();
         let dest =
-            std::env::temp_dir().join(format!("ndm-tui-ergo-{}-{}-{tag}", std::process::id(), n));
+            std::env::temp_dir().join(format!("nscr-tui-ergo-{}-{}-{tag}", std::process::id(), n));
         std::fs::create_dir_all(&dest).unwrap();
         let src = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("tests")

@@ -580,7 +580,7 @@ mod tests {
         let backend =
             MockNiriBackend::new(vec![test_output("eDP-1", 0), test_output("HDMI-A-1", 1920)]);
         let dest =
-            std::env::temp_dir().join(format!("ndm-tui-settings-{tag}-{}", std::process::id()));
+            std::env::temp_dir().join(format!("nscr-tui-settings-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dest).unwrap();
         let src = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("tests")

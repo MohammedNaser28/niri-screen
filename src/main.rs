@@ -3,9 +3,9 @@ use std::process;
 
 use anyhow::Result;
 use clap::Parser;
-use niri_display_manager::cli::{print_error, run_command, Cli, Command};
-use niri_display_manager::core::Core;
-use niri_display_manager::tui::{App, ColorChoice, Palette, PaletteKind};
+use niri_screen::cli::{print_error, run_command, Cli, Command};
+use niri_screen::core::Core;
+use niri_screen::tui::{App, ColorChoice, Palette, PaletteKind};
 
 fn main() {
     let cli = Cli::parse();

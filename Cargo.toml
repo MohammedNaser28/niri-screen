@@ -1,14 +1,14 @@
 [package]
-name = "niri-display-manager"
-version = "1.1.0"
+name = "niri-screen"
+version = "1.1.1"
 edition = "2021"
 description = "Terminal-first Niri display manager (TUI and CLI)"
 license = "MIT"
-repository = "https://github.com/MohammedNaser28/niri-display-manager"
-homepage = "https://github.com/MohammedNaser28/niri-display-manager"
+repository = "https://github.com/MohammedNaser28/niri-screen"
+homepage = "https://github.com/MohammedNaser28/niri-screen"
 
 [[bin]]
-name = "ndm"
+name = "nscr"
 path = "src/main.rs"
 
 [dependencies]

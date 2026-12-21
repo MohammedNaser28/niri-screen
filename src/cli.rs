@@ -24,18 +24,18 @@ Apply modes:
 If no subcommand is given, the TUI opens.
 
 Examples:
-  ndm list
-  ndm get eDP-1
-  ndm set eDP-1 --scale 1.25 --apply live
-  ndm set eDP-1 --position 0 0 --apply save
-  ndm set eDP-1 --mode 2560x1440@143.981 --scale 1.25 --apply both
-  ndm mirror eDP-1 HDMI-A-1 --apply live
-  ndm disable HDMI-A-1 --apply live
+  nscr list
+  nscr get eDP-1
+  nscr set eDP-1 --scale 1.25 --apply live
+  nscr set eDP-1 --position 0 0 --apply save
+  nscr set eDP-1 --mode 2560x1440@143.981 --scale 1.25 --apply both
+  nscr mirror eDP-1 HDMI-A-1 --apply live
+  nscr disable HDMI-A-1 --apply live
 ";
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "ndm",
+    name = "nscr",
     version,
     about = "Standalone terminal-first Niri display manager",
     after_help = AFTER_HELP,
@@ -501,7 +501,7 @@ mod tests {
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let dest =
-            std::env::temp_dir().join(format!("ndm-cli-test-{}-{}-{name}", std::process::id(), n));
+            std::env::temp_dir().join(format!("nscr-cli-test-{}-{}-{name}", std::process::id(), n));
         copy_dir(
             &std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("tests")
@@ -534,13 +534,13 @@ mod tests {
     }
 
     fn parse_ok(args: &[&str]) -> Cli {
-        let mut full = vec!["ndm"];
+        let mut full = vec!["nscr"];
         full.extend_from_slice(args);
         parse_from(&full).expect("parse")
     }
 
     fn parse_err(args: &[&str]) -> clap::Error {
-        let mut full = vec!["ndm"];
+        let mut full = vec!["nscr"];
         full.extend_from_slice(args);
         parse_from(&full).expect_err("expected clap error")
     }
@@ -789,11 +789,7 @@ mod tests {
     #[test]
     fn mirror_rejects_self_and_unknown_outputs() {
         let (_dir, mut core) = seeded("mirror-err", vec![test_output("eDP-1", true, 0)]);
-        let err = run(
-            &["mirror", "eDP-1", "eDP-1", "--apply", "live"],
-            &mut core,
-        )
-        .unwrap_err();
+        let err = run(&["mirror", "eDP-1", "eDP-1", "--apply", "live"], &mut core).unwrap_err();
         assert!(format!("{err:#}").contains("onto itself"));
         let err = run(&["mirror", "DP-9", "eDP-1", "--apply", "live"], &mut core).unwrap_err();
         assert!(format!("{err:#}").contains("was not found"));
@@ -881,7 +877,7 @@ mod tests {
 
         let backend = MockNiriBackend::new(vec![test_output("eDP-1", true, 0)]);
         let dest =
-            std::env::temp_dir().join(format!("ndm-cli-noconfig-{}-both", std::process::id()));
+            std::env::temp_dir().join(format!("nscr-cli-noconfig-{}-both", std::process::id()));
         std::fs::create_dir_all(&dest).unwrap();
         let path = dest.join("config.kdl");
         std::fs::write(&path, "input {}\n").unwrap();

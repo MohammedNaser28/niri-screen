@@ -8,8 +8,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use niri_display_manager::config::{ConfigError, ConfigStore, ConfigUpdate};
-use niri_display_manager::domain::Transform;
+use niri_screen::config::{ConfigError, ConfigStore, ConfigUpdate};
+use niri_screen::domain::Transform;
 
 fn fixtures() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -21,7 +21,7 @@ fn temp_copy(name: &str, fixture_dir: &str) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);
     let dest = std::env::temp_dir().join(format!(
-        "ndm-config-test-{}-{}-{name}",
+        "nscr-config-test-{}-{}-{name}",
         std::process::id(),
         n
     ));

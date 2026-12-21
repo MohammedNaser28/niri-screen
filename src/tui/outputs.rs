@@ -304,7 +304,7 @@ mod tests {
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let dest = std::env::temp_dir().join(format!(
-            "ndm-tui-outputs-{}-{}-{tag}",
+            "nscr-tui-outputs-{}-{}-{tag}",
             std::process::id(),
             n
         ));

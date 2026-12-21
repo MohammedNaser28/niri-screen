@@ -1,4 +1,4 @@
-# Niri Display Manager
+# niri-screen
 
 Standalone terminal-first display manager for the [Niri](https://github.com/YaLTeR/niri) Wayland compositor.
 
@@ -12,40 +12,40 @@ It can:
 
 The TUI and CLI are frontends over the same Core. Neither talks to `niri` or config files directly.
 
-![ndm TUI: outputs, layout canvas, and settings](assets/clean.png)
+![nscr TUI: outputs, layout canvas, and settings](assets/clean.png)
 
 Pending changes are marked `~`, overlaps `!`, with the old → new values in the
 settings pane and a dashed ghost of the current rectangle on the canvas:
 
-![ndm TUI with pending refresh and scale changes](assets/pending.png)
+![nscr TUI with pending refresh and scale changes](assets/pending.png)
 
 Mirror mode (`c`) picks a target to stack onto the source:
 
-![ndm TUI in mirror mode](assets/mirror.png)
+![nscr TUI in mirror mode](assets/mirror.png)
 
 ## Installation
 
 ```bash
-cargo install niri-display-manager
+cargo install niri-screen
 ```
 
-This installs the `ndm` binary to `~/.cargo/bin` (make sure it is in your `PATH`), then run `ndm` to open the TUI.
+This installs the `nscr` binary to `~/.cargo/bin` (make sure it is in your `PATH`), then run `nscr` to open the TUI.
 
 ## Commands
 
 ```text
-ndm              # open the TUI
-ndm tui          # same
-ndm list
-ndm get <OUTPUT>
-ndm set <OUTPUT> ... --apply live|save|both
-ndm mirror <SOURCE> <TARGET> --apply live|save|both
-ndm enable <OUTPUT> --apply live|save|both
-ndm disable <OUTPUT> --apply live|save|both
-ndm refresh
+nscr              # open the TUI
+nscr tui          # same
+nscr list
+nscr get <OUTPUT>
+nscr set <OUTPUT> ... --apply live|save|both
+nscr mirror <SOURCE> <TARGET> --apply live|save|both
+nscr enable <OUTPUT> --apply live|save|both
+nscr disable <OUTPUT> --apply live|save|both
+nscr refresh
 
 # Global TUI flags (also accepted after the subcommand)
-ndm --color always --palette ansi
+nscr --color always --palette ansi
 ```
 
 Mutating commands require `--apply` so live vs save is never implicit.
@@ -65,23 +65,23 @@ Exit status is `0` on success and non-zero on failure.
 ## Examples
 
 ```bash
-ndm list
-ndm list --json
-ndm get eDP-1
-ndm get eDP-1 --json
+nscr list
+nscr list --json
+nscr get eDP-1
+nscr get eDP-1 --json
 
-ndm set eDP-1 --scale 1.25 --apply live
-ndm set eDP-1 --position 0 0 --apply save
-ndm set eDP-1 \
+nscr set eDP-1 --scale 1.25 --apply live
+nscr set eDP-1 --position 0 0 --apply save
+nscr set eDP-1 \
     --mode 2560x1440@143.981 \
     --scale 1.25 \
     --transform normal \
     --apply both
 
-ndm disable HDMI-A-1 --apply live
-ndm mirror eDP-1 HDMI-A-1 --apply live
-ndm enable HDMI-A-1 --apply both
-ndm refresh
+nscr disable HDMI-A-1 --apply live
+nscr mirror eDP-1 HDMI-A-1 --apply live
+nscr enable HDMI-A-1 --apply both
+nscr refresh
 ```
 
 `--mode` accepts `WIDTHxHEIGHT` or `WIDTHxHEIGHT@REFRESH` (for example `1920x1080` or `2560x1440@143.981`). `--transform` accepts `normal`, `90`, `180`, `270`, `flipped`, `flipped-90`, `flipped-180`, and `flipped-270`.

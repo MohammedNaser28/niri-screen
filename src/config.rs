@@ -489,10 +489,8 @@ fn open_brace_offset(source: &str, span_start: usize, span_end: usize) -> Option
             }
             b'/' if source[i..].starts_with("/*") => {
                 let rest = &source[i..end];
-                match rest.find("*/") {
-                    Some(j) => i += j + 2,
-                    None => return None,
-                }
+                let j = rest.find("*/")?;
+                i += j + 2;
             }
             _ => i += 1,
         }
@@ -892,7 +890,7 @@ mod tests {
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let dir = std::env::temp_dir().join(format!(
-            "niri-display-manager-test-{}-{}-{name}",
+            "niri-screen-test-{}-{}-{name}",
             std::process::id(),
             n
         ));

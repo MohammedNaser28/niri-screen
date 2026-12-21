@@ -608,7 +608,7 @@ impl Core {
 
     /// Validate and describe stacking `target` onto `source`, without
     /// touching any backend. This is the pure planning step shared by
-    /// [`Self::apply_mirror`] and the `ndm mirror` CLI path: existing
+    /// [`Self::apply_mirror`] and the `nscr mirror` CLI path: existing
     /// outputs, source != target, and nothing else (no enabled check —
     /// disabled outputs plan the same way they always have).
     ///
@@ -944,8 +944,11 @@ mod tests {
     fn fixture_store(name: &str, fixture_dir: &str) -> (std::path::PathBuf, ConfigStore) {
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let dest =
-            std::env::temp_dir().join(format!("ndm-core-test-{}-{}-{name}", std::process::id(), n));
+        let dest = std::env::temp_dir().join(format!(
+            "nscr-core-test-{}-{}-{name}",
+            std::process::id(),
+            n
+        ));
         copy_dir(
             &std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("tests")
@@ -1281,7 +1284,7 @@ mod tests {
         let backend = MockNiriBackend::new(vec![test_output("eDP-1", true, 0)]);
         let probe = backend.clone();
         let dest = std::env::temp_dir().join(format!(
-            "ndm-core-noconfig-{}-{}",
+            "nscr-core-noconfig-{}-{}",
             std::process::id(),
             "both-cfg"
         ));

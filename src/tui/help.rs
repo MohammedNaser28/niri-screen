@@ -54,7 +54,7 @@ pub fn draw_help(f: &mut Frame, area: Rect, theme: &Palette) {
         height,
     };
     f.render_widget(Clear, rect);
-    let block = theme.pane_block(" Help ", true);
+    let block = theme.pane_block(" niri-screen Help ", true);
     f.render_widget(
         Paragraph::new(help_lines())
             .block(block)
