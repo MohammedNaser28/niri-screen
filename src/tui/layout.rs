@@ -244,41 +244,104 @@ mod tests {
     }
 
     #[test]
-    fn classify_breakpoints() {
-        assert_eq!(classify(Rect::new(0, 0, 160, 50)), LayoutKind::Wide);
-        assert_eq!(classify(Rect::new(0, 0, 100, 30)), LayoutKind::Medium);
-        assert_eq!(classify(Rect::new(0, 0, 80, 24)), LayoutKind::Medium);
-        assert_eq!(classify(Rect::new(0, 0, 60, 20)), LayoutKind::Compact);
-        assert_eq!(classify(Rect::new(0, 0, 40, 12)), LayoutKind::Compact);
+    fn classify_and_split_body_across_terminal_sizes() {
+        let breakpoints = [
+            (160, 50, LayoutKind::Wide),
+            (100, 30, LayoutKind::Medium),
+            (80, 24, LayoutKind::Medium),
+            (60, 20, LayoutKind::Compact),
+            (40, 12, LayoutKind::Compact),
+        ];
+        for (w, h, want) in breakpoints {
+            assert_eq!(classify(Rect::new(0, 0, w, h)), want, "{w}x{h}");
+        }
+
+        // Standard terminal sizes always allocate usable panes.
+        for (w, h) in [(80, 24), (100, 30), (120, 40), (160, 50)] {
+            let area = Rect::new(0, 0, w, h);
+            let p = split_body(area, classify(area));
+            let used = p.outputs.area() + p.layout.area() + p.settings.area();
+            assert!(used > 0, "{w}x{h} produced empty panes");
+        }
+
+        // Wide layout arranges all three panes side-by-side.
+        let wide = split_body(Rect::new(0, 0, 160, 40), LayoutKind::Wide);
+        assert!(wide.outputs.width > 0 && wide.layout.width > 0 && wide.settings.width > 0);
+        assert_eq!(wide.outputs.y, wide.layout.y);
+
+        // Zero and tiny areas never panic.
+        let empty = split_body(Rect::new(0, 0, 0, 0), LayoutKind::Wide);
+        assert_eq!(empty.outputs.width, 0);
+        let tiny = split_body(Rect::new(0, 0, 10, 8), LayoutKind::Compact);
+        assert!(tiny.settings.height > 0 || tiny.outputs.height > 0);
     }
 
     #[test]
-    fn split_never_panics_on_tiny_area() {
-        let p = split_body(Rect::new(0, 0, 0, 0), LayoutKind::Wide);
-        assert_eq!(p.outputs.width, 0);
-        let p = split_body(Rect::new(0, 0, 10, 8), LayoutKind::Compact);
-        assert!(p.settings.height > 0 || p.outputs.height > 0);
+    fn fit_world_positions_and_scales_monitor_layouts() {
+        // Side-by-side 1920 panels anchor at x=0 and stay >= 3 cols wide.
+        let side = fit_world(
+            &[wr(0, 0, 1920, 1080), wr(1920, 0, 1920, 1080)],
+            40,
+            10,
+            2.0,
+        );
+        assert!(side.scale < 1.0);
+        assert_eq!(side.origin_x, 0.0);
+        assert!(1920.0 * side.scale >= 3.0);
+
+        // Negative coordinates anchor origin_x at the leftmost monitor.
+        let neg = fit_world(
+            &[wr(-200, -50, 1920, 1080), wr(1720, -50, 800, 600)],
+            50,
+            20,
+            2.0,
+        );
+        assert_eq!(neg.origin_x, -200.0);
+
+        // Side-by-side & centered-below preserve horizontal delta and aspect-compress vertical delta.
+        let beside = fit_world(
+            &[wr(0, 0, 1920, 1080), wr(1920, 0, 2560, 1440)],
+            80,
+            24,
+            2.0,
+        );
+        assert!(1920.0 * beside.scale > 0.0);
+        let below = fit_world(
+            &[wr(0, 0, 1920, 1080), wr(-320, 1080, 2560, 1440)],
+            80,
+            24,
+            2.0,
+        );
+        assert!(1080.0 * below.scale / below.aspect < 1080.0 * below.scale);
+
+        // Far-from-origin pair fits the monitors' bbox (not world origin 0,0).
+        let far = fit_world(
+            &[wr(7011, 1373, 1920, 1080), wr(9126, 1247, 2560, 1440)],
+            50,
+            20,
+            2.0,
+        );
+        assert_eq!(far.origin_x, 7011.0);
+        assert!(
+            far.origin_y > 0.0 && far.origin_y < 1247.0,
+            "origin_y {}",
+            far.origin_y
+        );
+        assert!((1373.0 - 1247.0) * far.scale / far.aspect < 5.0);
+        assert!(2115.0 * far.scale > 0.0);
+
+        // Scale is strictly linear in world coordinates.
+        let lin = Fit {
+            origin_x: 0.0,
+            origin_y: 0.0,
+            scale: 0.01,
+            aspect: 2.0,
+        };
+        assert!((3840.0 * lin.scale - 2.0 * (1920.0 * lin.scale)).abs() < 1e-9);
     }
 
     #[test]
-    fn fit_two_side_by_side_1920() {
-        let rects = [wr(0, 0, 1920, 1080), wr(1920, 0, 1920, 1080)];
-        let fit = fit_world(&rects, 40, 10, 2.0);
-        assert!(fit.scale < 1.0);
-        assert_eq!(fit.origin_x, 0.0);
-        // Each 1920-wide panel is at least 3 columns at this fit.
-        assert!(1920.0 * fit.scale >= 3.0);
-    }
-
-    #[test]
-    fn fit_negative_coordinates() {
-        let rects = [wr(-200, -50, 1920, 1080), wr(1720, -50, 800, 600)];
-        let fit = fit_world(&rects, 50, 20, 2.0);
-        assert_eq!(fit.origin_x, -200.0);
-    }
-
-    #[test]
-    fn fit_large_gap_does_not_collapse_to_adjacent() {
+    fn fit_world_preserves_large_gaps_above_scale_min() {
         let adjacent = [wr(0, 0, 1920, 1080), wr(1920, 0, 1920, 1080)];
         let far = [wr(0, 0, 1920, 1080), wr(11463, -181, 2560, 1440)];
         let fit_adj = fit_world(&adjacent, 40, 12, 2.0);
@@ -290,79 +353,13 @@ mod tests {
             gap_far > gap_adj * 2.0,
             "11463px gap ({gap_far}) must not look like 1920px ({gap_adj})"
         );
-    }
 
-    #[test]
-    fn reported_9126_1247_keeps_world_and_screen_delta() {
+        // Reported 9126,1247 offset keeps large horizontal screen delta and vertical compression.
         let edp = wr(0, 0, 1920, 1080);
         let hdmi = wr(9126, 1247, 2560, 1440);
-        assert_eq!(hdmi.x - edp.x, 9126);
-        assert_eq!(hdmi.y - edp.y, 1247);
-        let inner = Rect::new(0, 0, 80, 24);
-        let fit = fit_world(&[edp, hdmi], inner.width, inner.height, 2.0);
-        // The 9126px gap spans far more cells than one panel width + 20,
-        // and the 1247px vertical delta is aspect-compressed on screen.
-        assert!(9126.0 * fit.scale >= 1920.0 * fit.scale + 20.0);
-        assert!(1247.0 * fit.scale / fit.aspect < 1247.0 * fit.scale);
-    }
-
-    #[test]
-    fn side_by_side_and_centered_below_preserve_delta() {
-        let inner = Rect::new(0, 0, 80, 24);
-        let a = wr(0, 0, 1920, 1080);
-        let beside = wr(1920, 0, 2560, 1440);
-        let fit = fit_world(&[a, beside], inner.width, inner.height, 2.0);
-        // Horizontal origin delta and vertical (aspect-compressed) delta.
-        assert!(1920.0 * fit.scale > 0.0);
-        let below = wr(-320, 1080, 2560, 1440);
-        let fit_b = fit_world(&[a, below], inner.width, inner.height, 2.0);
-        assert!(1080.0 * fit_b.scale / fit_b.aspect < 1080.0 * fit_b.scale);
-    }
-
-    #[test]
-    fn far_from_origin_pair_fits_monitors_not_origin() {
-        let edp = wr(7011, 1373, 1920, 1080);
-        let hdmi = wr(9126, 1247, 2560, 1440);
-        let inner = Rect::new(0, 0, 50, 20);
-        let fit = fit_world(&[edp, hdmi], inner.width, inner.height, 2.0);
-        // Bounds are the monitors only; origin (0,0) is outside the view.
-        // Width fills the pane exactly, so origin_x anchors at min_x; the
-        // ~12 unused rows are split evenly, shifting origin_y up by half
-        // the slack (centering), which keeps (0,0) above the view.
-        assert_eq!(fit.origin_x, 7011.0);
-        assert!(fit.origin_y > 0.0 && fit.origin_y < 1247.0, "origin_y {}", fit.origin_y);
-        // eDP sits at the bounds corner: (1373-1247)px down is < 5 rows.
-        assert!((1373.0 - 1247.0) * fit.scale / fit.aspect < 5.0);
-        assert!(2115.0 * fit.scale > 0.0);
-    }
-
-    #[test]
-    fn relative_geometry_doubles_with_same_scale() {
-        let fit = Fit {
-            origin_x: 0.0,
-            origin_y: 0.0,
-            scale: 0.01,
-            aspect: 2.0,
-        };
-        let d1 = 1920.0 * fit.scale;
-        let d2 = 3840.0 * fit.scale;
-        assert!((d2 - 2.0 * d1).abs() < 1e-9);
-    }
-
-    #[test]
-    fn requested_terminal_sizes_split_safely() {
-        for (w, h) in [(80, 24), (100, 30), (120, 40), (160, 50)] {
-            let kind = classify(Rect::new(0, 0, w, h));
-            let p = split_body(Rect::new(0, 0, w, h), kind);
-            let used = p.outputs.area() + p.layout.area() + p.settings.area();
-            assert!(used > 0, "{w}x{h} produced empty panes");
-        }
-    }
-
-    #[test]
-    fn wide_layout_has_three_panes() {
-        let p = split_body(Rect::new(0, 0, 160, 40), LayoutKind::Wide);
-        assert!(p.outputs.width > 0 && p.layout.width > 0 && p.settings.width > 0);
-        assert_eq!(p.outputs.y, p.layout.y);
+        assert_eq!((hdmi.x - edp.x, hdmi.y - edp.y), (9126, 1247));
+        let fit_rep = fit_world(&[edp, hdmi], 80, 24, 2.0);
+        assert!(9126.0 * fit_rep.scale >= 1920.0 * fit_rep.scale + 20.0);
+        assert!(1247.0 * fit_rep.scale / fit_rep.aspect < 1247.0 * fit_rep.scale);
     }
 }

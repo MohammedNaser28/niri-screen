@@ -125,74 +125,87 @@ impl Focus {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     #[test]
-    fn pane_mapping_covers_all_targets() {
-        assert_eq!(Focus::Outputs.pane(), Pane::Outputs);
-        assert_eq!(Focus::Layout.pane(), Pane::Layout);
-        for f in [
-            Focus::Resolution,
-            Focus::Refresh,
-            Focus::Scale,
-            Focus::Position,
-            Focus::Transform,
-            Focus::Enable,
-            Focus::ApplyLive,
-            Focus::ApplySave,
-            Focus::ApplyBoth,
-        ] {
-            assert_eq!(f.pane(), Pane::Settings, "{f:?}");
-        }
-    }
+    fn tab_backtab_cycle_pane_mapping_and_names() {
+        let expected_panes = [
+            (Focus::Outputs, Pane::Outputs),
+            (Focus::Layout, Pane::Layout),
+            (Focus::Resolution, Pane::Settings),
+            (Focus::Refresh, Pane::Settings),
+            (Focus::Scale, Pane::Settings),
+            (Focus::Position, Pane::Settings),
+            (Focus::Transform, Pane::Settings),
+            (Focus::Enable, Pane::Settings),
+            (Focus::ApplyLive, Pane::Settings),
+            (Focus::ApplySave, Pane::Settings),
+            (Focus::ApplyBoth, Pane::Settings),
+        ];
+        assert_eq!(expected_panes.len(), Focus::ALL.len());
 
-    #[test]
-    fn tab_cycle_visits_every_target_once() {
-        let mut f = Focus::Outputs;
+        let mut cur = Focus::Outputs;
         let mut seen = Vec::new();
-        for _ in 0..Focus::ALL.len() {
-            seen.push(f);
-            f = f.next();
+        let mut names = HashSet::new();
+        for &(target, pane) in &expected_panes {
+            assert_eq!(cur, target);
+            assert_eq!(target.pane(), pane, "{target:?}");
+            assert_eq!(target.next().prev(), target, "{target:?}");
+            assert_eq!(target.prev().next(), target, "{target:?}");
+            assert!(!target.name().is_empty(), "{target:?}");
+            assert!(names.insert(target.name()), "duplicate name for {target:?}");
+            seen.push(cur);
+            cur = cur.next();
         }
-        assert_eq!(f, Focus::Outputs);
-        assert_eq!(seen.len(), Focus::ALL.len());
-        for item in Focus::ALL {
-            assert!(seen.contains(&item), "missing {item:?}");
-        }
+        assert_eq!(cur, Focus::Outputs);
+        assert_eq!(seen.as_slice(), &Focus::ALL);
     }
 
     #[test]
-    fn backtab_is_inverse_of_tab() {
-        for f in Focus::ALL {
-            assert_eq!(f.next().prev(), f);
-            assert_eq!(f.prev().next(), f);
+    fn settings_vertical_and_apply_horizontal_navigation() {
+        let down_cases = [
+            (Focus::Resolution, Focus::Refresh),
+            (Focus::Refresh, Focus::Scale),
+            (Focus::Scale, Focus::Position),
+            (Focus::Position, Focus::Transform),
+            (Focus::Transform, Focus::Enable),
+            (Focus::Enable, Focus::ApplyLive),
+            (Focus::ApplyLive, Focus::ApplyLive),
+            (Focus::Outputs, Focus::Outputs),
+        ];
+        for (from, want) in down_cases {
+            assert_eq!(from.settings_down(), want, "down from {from:?}");
         }
-    }
 
-    #[test]
-    fn every_focus_has_a_distinct_readout_name() {
-        use std::collections::HashSet;
-        let names: HashSet<_> = Focus::ALL.iter().map(|f| f.name()).collect();
-        assert_eq!(names.len(), Focus::ALL.len());
-        assert!(names.iter().all(|n| !n.is_empty()));
-    }
+        let up_cases = [
+            (Focus::Resolution, Focus::Resolution),
+            (Focus::Refresh, Focus::Resolution),
+            (Focus::Scale, Focus::Refresh),
+            (Focus::Position, Focus::Scale),
+            (Focus::Transform, Focus::Position),
+            (Focus::Enable, Focus::Transform),
+            (Focus::ApplyLive, Focus::Enable),
+            (Focus::ApplySave, Focus::Enable),
+            (Focus::ApplyBoth, Focus::Enable),
+            (Focus::Layout, Focus::Layout),
+        ];
+        for (from, want) in up_cases {
+            assert_eq!(from.settings_up(), want, "up from {from:?}");
+        }
 
-    #[test]
-    fn settings_vertical_navigation_and_apply_row_stepping() {
-        assert_eq!(Focus::Resolution.settings_up(), Focus::Resolution);
-        assert_eq!(Focus::Resolution.settings_down(), Focus::Refresh);
-        assert_eq!(Focus::Refresh.settings_down(), Focus::Scale);
-        assert_eq!(Focus::Scale.settings_down(), Focus::Position);
-        assert_eq!(Focus::Position.settings_down(), Focus::Transform);
-        assert_eq!(Focus::Transform.settings_down(), Focus::Enable);
-        assert_eq!(Focus::Enable.settings_down(), Focus::ApplyLive);
-        assert_eq!(Focus::ApplyLive.settings_down(), Focus::ApplyLive);
-        assert_eq!(Focus::ApplySave.settings_up(), Focus::Enable);
-        assert_eq!(Focus::ApplyBoth.settings_up(), Focus::Enable);
-
-        assert_eq!(Focus::ApplyLive.apply_step(1), Focus::ApplySave);
-        assert_eq!(Focus::ApplySave.apply_step(1), Focus::ApplyBoth);
-        assert_eq!(Focus::ApplyBoth.apply_step(1), Focus::ApplyLive);
-        assert_eq!(Focus::ApplyLive.apply_step(-1), Focus::ApplyBoth);
-        assert_eq!(Focus::Scale.apply_step(1), Focus::Scale);
+        let apply_cases = [
+            (Focus::ApplyLive, 1, Focus::ApplySave),
+            (Focus::ApplySave, 1, Focus::ApplyBoth),
+            (Focus::ApplyBoth, 1, Focus::ApplyLive),
+            (Focus::ApplyLive, -1, Focus::ApplyBoth),
+            (Focus::Scale, 1, Focus::Scale),
+        ];
+        for (from, dir, want) in apply_cases {
+            assert_eq!(
+                from.apply_step(dir),
+                want,
+                "apply_step({dir}) from {from:?}"
+            );
+        }
     }
 }

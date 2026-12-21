@@ -267,57 +267,82 @@ pub(super) fn output_row_text(
 #[cfg(test)]
 mod tests {
     use super::output_row_text;
-    use crate::tui::theme::Palette;
+    use crate::config::ConfigStore;
+    use crate::core::{ApplyMode, Core};
+    use crate::domain::{MilliHz, Mode, Output, OutputName, Position, Scale, Transform};
+    use crate::niri::MockNiriBackend;
+    use crate::tui::theme::{Glyph, Palette};
+    use ratatui::backend::TestBackend;
+    use ratatui::layout::Rect;
+    use ratatui::style::Color;
 
     fn pal() -> Palette {
         Palette::new(true, true)
     }
 
-    #[test]
-    fn row_text_marks_state_after_the_name() {
-        let p = pal();
-        assert_eq!(
-            output_row_text(&p, "eDP-1", true, false, false, false, None),
-            "eDP-1"
-        );
-        assert_eq!(
-            output_row_text(&p, "eDP-1", true, true, false, false, None),
-            "eDP-1 ●"
-        );
-        assert_eq!(
-            output_row_text(&p, "eDP-1", true, false, true, false, None),
-            "eDP-1 ~"
-        );
-        assert_eq!(
-            output_row_text(&p, "eDP-1", true, false, false, true, None),
-            "eDP-1 !"
-        );
-        assert_eq!(
-            output_row_text(&p, "eDP-1", true, true, true, true, None),
-            "eDP-1 ● ~ !"
-        );
+    fn test_output(name: &str, x: i32, enabled: bool) -> Output {
+        let mode = Mode {
+            width: 1920,
+            height: 1080,
+            refresh: MilliHz(144000),
+            preferred: true,
+        };
+        Output {
+            name: OutputName::from(name),
+            enabled,
+            modes: vec![mode],
+            current: enabled.then_some(mode),
+            position: Position { x, y: 0 },
+            scale: Scale(1.0),
+            transform: Transform::Normal,
+            make: None,
+            model: None,
+        }
+    }
+
+    fn fixture_store(tag: &str) -> (std::path::PathBuf, ConfigStore) {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dest = std::env::temp_dir().join(format!(
+            "ndm-tui-outputs-{}-{}-{tag}",
+            std::process::id(),
+            n
+        ));
+        let src = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("simple");
+        std::fs::create_dir_all(&dest).unwrap();
+        for entry in std::fs::read_dir(&src).unwrap() {
+            let entry = entry.unwrap();
+            std::fs::copy(entry.path(), dest.join(entry.file_name())).unwrap();
+        }
+        let root = dest.join("config.kdl");
+        (dest, ConfigStore::new(root))
     }
 
     #[test]
-    fn row_geometry_is_identical_across_states() {
-        // Enabled rows always start with the name; state only appends.
+    fn row_text_formats_markers_and_preserves_geometry() {
         let p = pal();
-        let plain = output_row_text(&p, "HDMI-A-1", true, false, false, false, None);
-        let styled = output_row_text(&p, "HDMI-A-1", true, true, true, true, None);
-        assert!(styled.starts_with(&plain));
-    }
-
-    #[test]
-    fn disabled_marker_is_the_only_prefix() {
-        let p = pal();
-        assert_eq!(
-            output_row_text(&p, "DP-1", false, false, false, false, None),
-            "○ DP-1"
-        );
-        assert_eq!(
-            output_row_text(&p, "DP-1", false, true, false, false, None),
-            "○ DP-1 ●"
-        );
+        let cases = [
+            ("eDP-1", true, false, false, false, None, "eDP-1"),
+            ("eDP-1", true, true, false, false, None, "eDP-1 ●"),
+            ("eDP-1", true, false, true, false, None, "eDP-1 ~"),
+            ("eDP-1", true, false, false, true, None, "eDP-1 !"),
+            ("eDP-1", true, true, true, true, None, "eDP-1 ● ~ !"),
+            ("DP-1", false, false, false, false, None, "○ DP-1"),
+            ("DP-1", false, true, false, false, None, "○ DP-1 ●"),
+        ];
+        for (name, enabled, focused, dirty, overlap, mirror, expect) in cases {
+            let got = output_row_text(&p, name, enabled, focused, dirty, overlap, mirror);
+            assert_eq!(got, expect);
+            if enabled {
+                assert!(
+                    got.starts_with(name),
+                    "enabled row must start with name: {got:?}"
+                );
+            }
+        }
     }
 
     /// Render-level check: at common terminal sizes, every display-list row
@@ -325,54 +350,6 @@ mod tests {
     /// any combination (the fixed gutter carries the cursor glyph).
     #[test]
     fn list_rows_share_x_across_selection_and_focus_at_common_sizes() {
-        use crate::config::ConfigStore;
-        use crate::core::Core;
-        use crate::domain::{MilliHz, Mode, Output, OutputName, Position, Scale, Transform};
-        use crate::niri::MockNiriBackend;
-        use ratatui::backend::TestBackend;
-        use ratatui::layout::Rect;
-
-        fn output(name: &str, x: i32) -> Output {
-            let mode = Mode {
-                width: 1920,
-                height: 1080,
-                refresh: MilliHz(144000),
-                preferred: true,
-            };
-            Output {
-                name: OutputName::from(name),
-                enabled: true,
-                modes: vec![mode],
-                current: Some(mode),
-                position: Position { x, y: 0 },
-                scale: Scale(1.0),
-                transform: Transform::Normal,
-                make: None,
-                model: None,
-            }
-        }
-
-        fn fixture_store(tag: &str) -> (std::path::PathBuf, ConfigStore) {
-            static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let dest = std::env::temp_dir().join(format!(
-                "ndm-tui-geom-{}-{}-{tag}",
-                std::process::id(),
-                n
-            ));
-            let src = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("tests")
-                .join("fixtures")
-                .join("simple");
-            std::fs::create_dir_all(&dest).unwrap();
-            for entry in std::fs::read_dir(&src).unwrap() {
-                let entry = entry.unwrap();
-                std::fs::copy(entry.path(), dest.join(entry.file_name())).unwrap();
-            }
-            let root = dest.join("config.kdl");
-            (dest, ConfigStore::new(root))
-        }
-
         fn row_xs(buf: &ratatui::buffer::Buffer) -> (Vec<u16>, bool) {
             // Scan only the outputs pane rect: the same names also appear
             // as canvas labels and in the settings title.
@@ -408,9 +385,11 @@ mod tests {
 
         for (w, h) in [(80u16, 24u16), (100, 30), (120, 40), (160, 50)] {
             for select in ["eDP-1", "HDMI-A-1"] {
-                let backend =
-                    MockNiriBackend::new(vec![output("eDP-1", 0), output("HDMI-A-1", 1920)])
-                        .with_focused("eDP-1");
+                let backend = MockNiriBackend::new(vec![
+                    test_output("eDP-1", 0, true),
+                    test_output("HDMI-A-1", 1920, true),
+                ])
+                .with_focused("eDP-1");
                 let (_dir, store) = fixture_store("geom");
                 let mut core = Core::load(Box::new(backend), store).unwrap();
                 // Make eDP-1 dirty so focused+dirty and plain rows coexist.
@@ -418,8 +397,7 @@ mod tests {
                 core.recompute_dirty();
                 assert!(core.select_name(select));
                 let mut app = super::super::App::new(core, Palette::new(true, true)).unwrap();
-                let backend = TestBackend::new(w, h);
-                let mut terminal = ratatui::Terminal::new(backend).unwrap();
+                let mut terminal = ratatui::Terminal::new(TestBackend::new(w, h)).unwrap();
                 terminal.draw(|f| app.draw(f)).unwrap();
                 let (xs, saw_prefix) = row_xs(terminal.backend().buffer());
                 assert_eq!(xs.len(), 2, "{w}x{h} select={select}: {xs:?}");
@@ -439,13 +417,13 @@ mod tests {
         assert!(super::legend_lines(&p, 20).is_empty());
         let line1 = format!(
             "{} niri focus  {} draft",
-            p.glyph(super::super::theme::Glyph::Focused),
-            p.glyph(super::super::theme::Glyph::Dirty)
+            p.glyph(Glyph::Focused),
+            p.glyph(Glyph::Dirty)
         );
         let line2 = format!(
             "{} overlap  {} mirror",
-            p.glyph(super::super::theme::Glyph::Error),
-            p.glyph(super::super::theme::Glyph::Mirror)
+            p.glyph(Glyph::Error),
+            p.glyph(Glyph::Mirror)
         );
         for w in [22u16, 26, 28] {
             let lines = super::legend_lines(&p, w);
@@ -463,128 +441,21 @@ mod tests {
         assert!(lines[1].ends_with("mirror"), "{:?}", lines[1]);
     }
 
-    /// Each glyph renders for exactly its one meaning: cursor `▸` on the
-    /// selected row, `●` niri-focused, `~` dirty, `!` overlap, `○`
-    /// disabled, and `✓` on the current refresh rate in Settings.
+    /// End-to-end render check: every glyph renders for its single meaning,
+    /// overlap warnings/hatch/ghost outlines render in place, and Apply is
+    /// refused without touching any backend.
     #[test]
-    fn glyphs_render_for_their_single_meaning() {
-        use crate::config::ConfigStore;
-        use crate::core::Core;
-        use crate::domain::{MilliHz, Mode, Output, OutputName, Position, Scale, Transform};
-        use crate::niri::MockNiriBackend;
-        use ratatui::backend::TestBackend;
-
-        fn output(name: &str, x: i32, enabled: bool) -> Output {
-            let mode = Mode {
-                width: 1920,
-                height: 1080,
-                refresh: MilliHz(144000),
-                preferred: true,
-            };
-            Output {
-                name: OutputName::from(name),
-                enabled,
-                modes: vec![mode],
-                current: enabled.then_some(mode),
-                position: Position { x, y: 0 },
-                scale: Scale(1.0),
-                transform: Transform::Normal,
-                make: None,
-                model: None,
-            }
-        }
-
+    fn glyphs_and_overlap_warning_render_and_refuse_apply() {
         let backend = MockNiriBackend::new(vec![
-            output("eDP-1", 0, true),
-            output("HDMI-A-1", 1920, true),
-            output("DP-1", 3840, false),
+            test_output("eDP-1", 0, true),
+            test_output("HDMI-A-1", 1920, true),
+            test_output("DP-1", 3840, false),
         ])
         .with_focused("eDP-1");
-        let dest = std::env::temp_dir().join(format!("ndm-tui-glyphs-{}", std::process::id()));
-        std::fs::create_dir_all(&dest).unwrap();
-        let src = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests")
-            .join("fixtures")
-            .join("simple");
-        for entry in std::fs::read_dir(&src).unwrap() {
-            let entry = entry.unwrap();
-            std::fs::copy(entry.path(), dest.join(entry.file_name())).unwrap();
-        }
-        let mut core =
-            Core::load(Box::new(backend), ConfigStore::new(dest.join("config.kdl"))).unwrap();
-        // eDP-1 dirty and overlapping HDMI-A-1.
-        core.draft_mut().unwrap().position = Position { x: 1820, y: 0 };
-        core.draft_mut().unwrap().scale = Scale(1.25);
-        core.recompute_dirty();
-        let mut app = super::super::App::new(core, Palette::new(true, true)).unwrap();
-        let mut terminal = ratatui::Terminal::new(TestBackend::new(140, 40)).unwrap();
-        terminal.draw(|f| app.draw(f)).unwrap();
-        let buf = terminal.backend().buffer();
-        let mut text = String::new();
-        for y in buf.area.y..buf.area.y + buf.area.height {
-            for x in buf.area.x..buf.area.x + buf.area.width {
-                text.push_str(buf[(x, y)].symbol());
-            }
-            text.push('\n');
-        }
-        assert!(text.contains("▸ eDP-1"), "cursor glyph:\n{text}");
-        assert!(
-            text.contains("eDP-1 ● ~ !"),
-            "focused/dirty/overlap:\n{text}"
-        );
-        assert!(text.contains("○ DP-1"), "disabled glyph:\n{text}");
-        assert!(text.contains("144 Hz ✓"), "current rate:\n{text}");
-        assert!(!text.contains('*'), "legacy `*` marker leaked:\n{text}");
-    }
-
-    /// Overlap UX: the settings pane warns while editing, the overlapping
-    /// monitor keeps its rectangle but gets the warning border, and Apply
-    /// is refused without touching any backend.
-    #[test]
-    fn overlap_warning_rendered_and_apply_refused() {
-        use crate::config::ConfigStore;
-        use crate::core::{ApplyMode, Core};
-        use crate::domain::{MilliHz, Mode, Output, OutputName, Position, Scale, Transform};
-        use crate::niri::MockNiriBackend;
-        use ratatui::backend::TestBackend;
-        use ratatui::style::Color;
-
-        fn output(name: &str, x: i32) -> Output {
-            let mode = Mode {
-                width: 1920,
-                height: 1080,
-                refresh: MilliHz(144000),
-                preferred: true,
-            };
-            Output {
-                name: OutputName::from(name),
-                enabled: true,
-                modes: vec![mode],
-                current: Some(mode),
-                position: Position { x, y: 0 },
-                scale: Scale(1.0),
-                transform: Transform::Normal,
-                make: None,
-                model: None,
-            }
-        }
-
-        let backend = MockNiriBackend::new(vec![output("eDP-1", 0), output("HDMI-A-1", 1920)]);
         let probe = backend.clone();
-        let dest =
-            std::env::temp_dir().join(format!("ndm-tui-overlap-{}-warn", std::process::id()));
-        std::fs::create_dir_all(&dest).unwrap();
-        let src = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests")
-            .join("fixtures")
-            .join("simple");
-        for entry in std::fs::read_dir(&src).unwrap() {
-            let entry = entry.unwrap();
-            std::fs::copy(entry.path(), dest.join(entry.file_name())).unwrap();
-        }
-        let mut core =
-            Core::load(Box::new(backend), ConfigStore::new(dest.join("config.kdl"))).unwrap();
-        // eDP-1 0..1920 moved to 1820..3740: 100px into HDMI-A-1.
+        let (_dir, store) = fixture_store("glyphs-overlap");
+        let mut core = Core::load(Box::new(backend), store).unwrap();
+        // eDP-1 0..1920 moved to 1820..3740: dirty and overlapping HDMI-A-1 by 100px.
         core.draft_mut().unwrap().position = Position { x: 1820, y: 0 };
         core.recompute_dirty();
         assert_eq!(core.layout_overlaps().len(), 1);
@@ -610,6 +481,18 @@ mod tests {
             }
             text.push('\n');
         }
+
+        // Single-meaning glyphs without legacy `*` markers.
+        assert!(text.contains("▸ eDP-1"), "cursor glyph:\n{text}");
+        assert!(
+            text.contains("eDP-1 ● ~ !"),
+            "focused/dirty/overlap:\n{text}"
+        );
+        assert!(text.contains("○ DP-1"), "disabled glyph:\n{text}");
+        assert!(text.contains("144 Hz ✓"), "current rate:\n{text}");
+        assert!(!text.contains('*'), "legacy `*` marker leaked:\n{text}");
+
+        // Overlap UX, warning border, hatch fill, ghost outline, and refusal.
         assert!(text.contains("! Layout overlaps"), "{text}");
         assert!(text.contains("eDP-1 ∩ HDMI-A-1"), "{text}");
         let flat: String = text.chars().filter(|c| !c.is_whitespace()).collect();

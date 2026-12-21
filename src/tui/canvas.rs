@@ -795,28 +795,7 @@ mod tests {
     }
 
     #[test]
-    fn label_has_no_state_prefix() {
-        for flags in [
-            (false, false, false, false),
-            (true, false, false, false),
-            (false, true, false, false),
-            (true, true, false, false),
-            (false, false, true, false),
-            (false, false, false, true),
-        ] {
-            let (sel, foc, hov, mov) = flags;
-            let item = item_with_flags(sel, foc, hov, mov);
-            let label = canvas_label(&item.name, item.niri_focused);
-            assert!(!label.starts_with('>'), "{flags:?}: {label:?}");
-            assert!(!label.starts_with('~'), "{flags:?}: {label:?}");
-            assert!(label.starts_with("eDP-1"), "{flags:?}: {label:?}");
-        }
-        assert_eq!(canvas_label("eDP-1", false), "eDP-1");
-        assert_eq!(canvas_label("eDP-1", true), "eDP-1 ●");
-    }
-
-    #[test]
-    fn rectangle_geometry_ignores_state() {
+    fn item_label_and_rect_ignore_interaction_state() {
         let inner = Rect::new(0, 0, 80, 24);
         let fit = fit_world(
             &[WorldRect {
@@ -831,7 +810,9 @@ mod tests {
         );
         let projection = Projection::new(&fit, inner);
         let baseline = canvas_rect(&item_with_flags(false, false, false, false), &projection);
+
         for flags in [
+            (false, false, false, false),
             (true, false, false, false),
             (false, true, false, false),
             (true, true, false, false),
@@ -839,66 +820,60 @@ mod tests {
             (false, false, false, true),
         ] {
             let (sel, foc, hov, mov) = flags;
-            assert_eq!(
-                canvas_rect(&item_with_flags(sel, foc, hov, mov), &projection),
-                baseline,
-                "{flags:?}"
-            );
+            let item = item_with_flags(sel, foc, hov, mov);
+            let label = canvas_label(&item.name, item.niri_focused);
+            assert!(!label.starts_with('>'), "{flags:?}: {label:?}");
+            assert!(!label.starts_with('~'), "{flags:?}: {label:?}");
+            assert!(label.starts_with("eDP-1"), "{flags:?}: {label:?}");
+            assert_eq!(canvas_rect(&item, &projection), baseline, "{flags:?}");
         }
+        assert_eq!(canvas_label("eDP-1", false), "eDP-1");
+        assert_eq!(canvas_label("eDP-1", true), "eDP-1 ●");
     }
 
     #[test]
-    fn origin_inside_view_is_marked() {
+    fn origin_mark_inside_and_outside_hints() {
         let inner = Rect::new(0, 0, 40, 10);
-        let fit = Fit {
+
+        let inside = Fit {
             origin_x: 0.0,
             origin_y: 0.0,
             scale: 0.01,
             aspect: 2.0,
         };
-        match origin_mark(&Projection::new(&fit, inner)) {
+        match origin_mark(&Projection::new(&inside, inner)) {
             Some(OriginMark::Inside(x, y)) => assert_eq!((x, y), (0, 0)),
             _ => panic!("origin at corner should be inside"),
         }
-    }
 
-    #[test]
-    fn origin_outside_view_gets_arrow_hint_toward_it() {
-        let inner = Rect::new(0, 0, 40, 10);
-        // Monitors far from origin: fit starts at 7011,1247, so (0,0) is
-        // up-left of the view.
-        let fit = Fit {
-            origin_x: 7011.0,
-            origin_y: 1247.0,
-            scale: 0.01,
-            aspect: 2.0,
-        };
-        match origin_mark(&Projection::new(&fit, inner)) {
-            Some(OriginMark::Hint(text, x, y)) => {
-                assert!(text.starts_with('↖'), "{text}");
-                assert!(text.contains("origin 0,0"), "{text}");
-                assert_eq!((x, y), (0, 0), "hint pinned to the toward-origin corner");
+        // Far-from-origin monitors produce directional edge hints toward (0,0).
+        let hint_cases = [
+            (7011.0, 1247.0, '↖', Some(0u16), 0u16),
+            (-5000.0, -5000.0, '↘', None, 9u16),
+        ];
+        for (origin_x, origin_y, arrow, expect_x, expect_y) in hint_cases {
+            let fit = Fit {
+                origin_x,
+                origin_y,
+                scale: 0.01,
+                aspect: 2.0,
+            };
+            match origin_mark(&Projection::new(&fit, inner)) {
+                Some(OriginMark::Hint(text, x, y)) => {
+                    assert!(text.starts_with(arrow), "{text}");
+                    assert!(text.contains("origin 0,0"), "{text}");
+                    if let Some(ex) = expect_x {
+                        assert_eq!(x, ex, "hint pinned to the toward-origin edge");
+                    }
+                    assert_eq!(y, expect_y);
+                }
+                _ => panic!("origin outside ({origin_x},{origin_y}) should produce a hint"),
             }
-            _ => panic!("origin outside should produce a hint"),
-        }
-        // Below-right origin points down-right.
-        let fit = Fit {
-            origin_x: -5000.0,
-            origin_y: -5000.0,
-            scale: 0.01,
-            aspect: 2.0,
-        };
-        match origin_mark(&Projection::new(&fit, inner)) {
-            Some(OriginMark::Hint(text, _, y)) => {
-                assert!(text.starts_with('↘'), "{text}");
-                assert_eq!(y, 9);
-            }
-            _ => panic!("expected hint"),
         }
     }
 
     #[test]
-    fn aspect_2_renders_1920x1080_at_visual_16_to_9() {
+    fn projection_preserves_aspect_and_centers_monitors() {
         let inner = Rect::new(0, 0, 80, 24);
         let world = WorldRect {
             x: 0,
@@ -906,55 +881,71 @@ mod tests {
             w: 1920,
             h: 1080,
         };
-        let fit = fit_world(&[world], inner.width, inner.height, 2.0);
-        let projection = Projection::new(&fit, inner);
-        let r = projection.rect_clipped(world).unwrap();
-        // Visual size uses each axis' own px-per-cell, so cells (taller
-        // than wide) do not stretch the panel portrait.
-        let visual_w = f64::from(r.width) * projection.px_per_col;
-        let visual_h = f64::from(r.height) * projection.px_per_row;
-        let ratio = visual_w / visual_h;
         let expect = 16.0 / 9.0;
-        assert!(
-            (ratio - expect).abs() / expect < 0.08,
-            "visual ratio {ratio} vs {expect} (rect {r:?}, px/col {}, px/row {})",
-            projection.px_per_col,
-            projection.px_per_row
-        );
-        assert!(r.height < r.width, "panel must not render portrait: {r:?}");
-    }
 
-    #[test]
-    fn aspect_1_square_cells_still_work() {
-        let inner = Rect::new(0, 0, 80, 24);
-        let world = WorldRect {
-            x: 0,
+        for aspect in [2.0, 1.0] {
+            let fit = fit_world(&[world], inner.width, inner.height, aspect);
+            let projection = Projection::new(&fit, inner);
+            if aspect == 1.0 {
+                assert_eq!(projection.px_per_col, projection.px_per_row);
+            }
+            let r = projection.rect_clipped(world).unwrap();
+            let visual_w = f64::from(r.width) * projection.px_per_col;
+            let visual_h = f64::from(r.height) * projection.px_per_row;
+            let ratio = visual_w / visual_h;
+            assert!(
+                (ratio - expect).abs() / expect < 0.08,
+                "aspect={aspect}: visual ratio {ratio} vs {expect} (rect {r:?})"
+            );
+            assert!(
+                r.height < r.width,
+                "aspect={aspect}: rendered portrait: {r:?}"
+            );
+        }
+
+        // Two-monitor fixture at 118x40: union spans >=90% of one axis and centers within 1 cell.
+        let wide_inner = Rect::new(0, 0, 118, 40);
+        let a = world;
+        let b = WorldRect {
+            x: 1920,
             y: 0,
             w: 1920,
             h: 1080,
         };
-        let fit = fit_world(&[world], inner.width, inner.height, 1.0);
-        let projection = Projection::new(&fit, inner);
-        assert_eq!(projection.px_per_col, projection.px_per_row);
-        let r = projection.rect_clipped(world).unwrap();
-        let ratio = f64::from(r.width) / f64::from(r.height);
-        let expect = 16.0 / 9.0;
-        assert!(
-            (ratio - expect).abs() / expect < 0.08,
-            "{ratio} vs {expect}"
+        let fit = fit_world(&[a, b], wide_inner.width, wide_inner.height, 2.0);
+        let projection = Projection::new(&fit, wide_inner);
+        let ra = projection.rect_clipped(a).unwrap();
+        let rb = projection.rect_clipped(b).unwrap();
+        let (x0, y0) = (ra.x.min(rb.x), ra.y.min(rb.y));
+        let (x1, y1) = (
+            (ra.x + ra.width).max(rb.x + rb.width),
+            (ra.y + ra.height).max(rb.y + rb.height),
         );
+        let span_w = x1 - x0;
+        let span_h = y1 - y0;
+        assert!(
+            u32::from(span_w) * 10 >= 9 * u32::from(wide_inner.width)
+                || u32::from(span_h) * 10 >= 9 * u32::from(wide_inner.height),
+            "bbox {span_w}x{span_h} does not fill 90% of either axis of {wide_inner:?}"
+        );
+        let center_x = f64::from(x0) + f64::from(span_w) / 2.0;
+        let center_y = f64::from(y0) + f64::from(span_h) / 2.0;
+        assert!((center_x - f64::from(wide_inner.width) / 2.0).abs() <= 1.0);
+        assert!((center_y - f64::from(wide_inner.height) / 2.0).abs() <= 1.0);
     }
 
     #[test]
-    fn to_world_round_trips_to_screen_within_one_cell() {
-        let inner = Rect::new(3, 2, 50, 18);
-        let fit = Fit {
-            origin_x: -200.0,
-            origin_y: 10.0,
-            scale: 0.0125,
-            aspect: 2.0,
-        };
-        let projection = Projection::new(&fit, inner);
+    fn projection_roundtrips_clips_and_hit_tests() {
+        // Screen/world roundtrip within one cell across positive and negative coordinates.
+        let rt_proj = Projection::new(
+            &Fit {
+                origin_x: -200.0,
+                origin_y: 10.0,
+                scale: 0.0125,
+                aspect: 2.0,
+            },
+            Rect::new(3, 2, 50, 18),
+        );
         for (x, y) in [
             (0, 0),
             (1920, 1080),
@@ -962,21 +953,13 @@ mod tests {
             (11463, -181),
             (10_000, 0),
         ] {
-            let (c, r) = projection.to_screen(x, y);
-            let (wx, wy) = projection.to_world(c, r);
-            assert!(
-                (wx - f64::from(x)).abs() <= projection.px_per_col,
-                "{wx} vs {x} exceeds one column"
-            );
-            assert!(
-                (wy - f64::from(y)).abs() <= projection.px_per_row,
-                "{wy} vs {y} exceeds one row"
-            );
+            let (c, r) = rt_proj.to_screen(x, y);
+            let (wx, wy) = rt_proj.to_world(c, r);
+            assert!((wx - f64::from(x)).abs() <= rt_proj.px_per_col);
+            assert!((wy - f64::from(y)).abs() <= rt_proj.px_per_row);
         }
-    }
 
-    #[test]
-    fn click_inside_projected_rect_hits_right_output() {
+        // Hit-testing inside projected rects hits the matching output; misses return None.
         let inner = Rect::new(0, 0, 80, 24);
         let a = WorldRect {
             x: 0,
@@ -1004,67 +987,18 @@ mod tests {
             Some("B")
         );
         assert!(projection.hit_test(&items, 0, 23).is_none());
-    }
 
-    #[test]
-    fn two_monitor_bbox_fills_and_centers_in_118x40() {
-        // Two-monitor fixture at a 118x40 inner rect: the projected union
-        // must span >=90% of at least one axis and be centered within
-        // 1 cell on both axes (not anchored top-left, not SCALE_MAX-capped).
-        let inner = Rect::new(0, 0, 118, 40);
-        let a = WorldRect {
-            x: 0,
-            y: 0,
-            w: 1920,
-            h: 1080,
-        };
-        let b = WorldRect {
-            x: 1920,
-            y: 0,
-            w: 1920,
-            h: 1080,
-        };
-        let fit = fit_world(&[a, b], inner.width, inner.height, 2.0);
-        let projection = Projection::new(&fit, inner);
-        let ra = projection.rect_clipped(a).unwrap();
-        let rb = projection.rect_clipped(b).unwrap();
-        let (x0, y0) = (ra.x.min(rb.x), ra.y.min(rb.y));
-        let (x1, y1) = (
-            (ra.x + ra.width).max(rb.x + rb.width),
-            (ra.y + ra.height).max(rb.y + rb.height),
+        // Off-canvas rects clip to None rather than clamping onto the edge.
+        let clip_proj = Projection::new(
+            &Fit {
+                origin_x: 0.0,
+                origin_y: 0.0,
+                scale: 1.0,
+                aspect: 2.0,
+            },
+            Rect::new(0, 0, 40, 10),
         );
-        let span_w = x1 - x0;
-        let span_h = y1 - y0;
-        assert!(
-            u32::from(span_w) * 10 >= 9 * u32::from(inner.width)
-                || u32::from(span_h) * 10 >= 9 * u32::from(inner.height),
-            "bbox {span_w}x{span_h} does not fill 90% of either axis of {inner:?}"
-        );
-        let center_x = f64::from(x0) + f64::from(span_w) / 2.0;
-        let center_y = f64::from(y0) + f64::from(span_h) / 2.0;
-        assert!(
-            (center_x - f64::from(inner.width) / 2.0).abs() <= 1.0,
-            "bbox center x {center_x} vs pane center {}",
-            f64::from(inner.width) / 2.0
-        );
-        assert!(
-            (center_y - f64::from(inner.height) / 2.0).abs() <= 1.0,
-            "bbox center y {center_y} vs pane center {}",
-            f64::from(inner.height) / 2.0
-        );
-    }
-
-    #[test]
-    fn off_canvas_rect_is_clipped_not_stuck_to_edge() {
-        let inner = Rect::new(0, 0, 40, 10);
-        let fit = Fit {
-            origin_x: 0.0,
-            origin_y: 0.0,
-            scale: 1.0,
-            aspect: 2.0,
-        };
-        let projection = Projection::new(&fit, inner);
-        assert!(projection
+        assert!(clip_proj
             .rect_clipped(WorldRect {
                 x: -400,
                 y: 0,

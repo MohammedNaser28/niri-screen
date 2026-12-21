@@ -584,8 +584,12 @@ mod mirror_tests {
     }
 
     #[test]
-    fn mirror_live_key_sequence_records_exactly_apply_mirror_calls() {
+    fn mirror_live_apply_records_mirror_call_and_preserves_drafts() {
         let (probe, mut app) = seeded(two_outputs());
+        app.core.draft_mut().unwrap().scale = Scale(1.25);
+        app.core.recompute_dirty();
+        assert_eq!(app.core.pending_change_count(), 1);
+
         app.handle_key(key(KeyCode::Char('c'))).unwrap();
         app.handle_key(key(KeyCode::Down)).unwrap();
         app.handle_key(key(KeyCode::Char('L'))).unwrap();
@@ -605,27 +609,22 @@ mod mirror_tests {
             app.core.get("HDMI-A-1").unwrap().position,
             Position { x: 0, y: 0 }
         );
+        // Pending scale draft survives a mirror apply.
+        assert_eq!(app.core.pending_change_count(), 1);
+        assert_eq!(app.core.draft().unwrap().scale, Scale(1.25));
     }
 
     #[test]
-    fn mirror_esc_makes_no_core_calls() {
-        let (probe, mut app) = seeded(two_outputs());
-        app.handle_key(key(KeyCode::Char('c'))).unwrap();
-        app.handle_key(key(KeyCode::Esc)).unwrap();
-        assert!(!app.interaction.is_mirroring());
-        assert!(probe.calls().is_empty(), "{:?}", probe.calls());
-        assert!(!app.quit);
-    }
-
-    #[test]
-    fn mirror_q_cancels_without_quit_prompt() {
-        let (probe, mut app) = seeded(two_outputs());
-        app.handle_key(key(KeyCode::Char('c'))).unwrap();
-        app.handle_key(key(KeyCode::Char('q'))).unwrap();
-        assert!(!app.interaction.is_mirroring());
-        assert!(!app.quit);
-        assert_eq!(app.overlay, Overlay::None);
-        assert!(probe.calls().is_empty());
+    fn mirror_cancel_keys_exit_without_calling_backend_or_quitting() {
+        for cancel in [KeyCode::Esc, KeyCode::Char('q')] {
+            let (probe, mut app) = seeded(two_outputs());
+            app.handle_key(key(KeyCode::Char('c'))).unwrap();
+            app.handle_key(key(cancel)).unwrap();
+            assert!(!app.interaction.is_mirroring(), "{cancel:?}");
+            assert!(!app.quit, "{cancel:?}");
+            assert_eq!(app.overlay, Overlay::None, "{cancel:?}");
+            assert!(probe.calls().is_empty(), "{cancel:?}: {:?}", probe.calls());
+        }
     }
 
     #[test]
@@ -645,23 +644,6 @@ mod mirror_tests {
             .calls()
             .iter()
             .any(|c| matches!(c, RuntimeCall::SetPosition { .. })));
-    }
-
-    #[test]
-    fn mirror_apply_keeps_existing_drafts() {
-        let (_probe, mut app) = seeded(two_outputs());
-        app.core.draft_mut().unwrap().scale = Scale(1.25);
-        app.core.recompute_dirty();
-        assert_eq!(app.core.pending_change_count(), 1);
-        app.handle_key(key(KeyCode::Char('c'))).unwrap();
-        app.handle_key(key(KeyCode::Char('L'))).unwrap();
-        assert!(!app.interaction.is_mirroring());
-        assert_eq!(
-            app.core.pending_change_count(),
-            1,
-            "pending scale draft must survive a mirror apply"
-        );
-        assert_eq!(app.core.draft().unwrap().scale, Scale(1.25));
     }
 }
 
@@ -762,7 +744,7 @@ mod palette_render_tests {
     }
 
     #[test]
-    fn color_on_focused_pane_cyan_dirty_yellow_overlap_red() {
+    fn color_on_renders_role_colors_and_header_status() {
         let buf = render_with(Palette::new(true, true), dirty_scale);
         assert!(
             cells(&buf).any(|c| c.symbol() == "╔" && c.fg == Color::Cyan),
@@ -781,21 +763,10 @@ mod palette_render_tests {
             cells(&buf).any(|c| c.symbol() == "░" && c.fg == Color::Red),
             "overlap hatch must be Red"
         );
-    }
-
-    #[test]
-    fn header_shows_overlap_and_pending_together_unless_mirroring() {
         // Dirty + overlapping draft: both header statuses appear together.
-        let buf = render_with(Palette::new(true, true), overlapping);
         let header = text(&buf).lines().next().unwrap().to_string();
         assert!(header.contains("! overlap"), "{header}");
         assert!(header.contains("~ 1 pending"), "{header}");
-        // Mirror mode replaces both (ASCII palette enters mirror in render_with).
-        let buf = render_with(Palette::new(true, false), overlapping);
-        let header = text(&buf).lines().next().unwrap().to_string();
-        assert!(header.contains("mirror mode"), "{header}");
-        assert!(!header.contains("overlap"), "{header}");
-        assert!(!header.contains("pending"), "{header}");
     }
 
     #[test]
@@ -827,7 +798,8 @@ mod palette_render_tests {
     }
 
     #[test]
-    fn unicode_off_uses_ascii_fallbacks_only() {
+    fn unicode_off_uses_ascii_fallbacks_and_mirror_header() {
+        // ASCII palette enters mirror mode in render_with.
         let buf = render_with(Palette::new(true, false), overlapping);
         let t = text(&buf);
         for ch in ['▸', '●', '○', '✓', '⧉', '░'] {
@@ -837,6 +809,11 @@ mod palette_render_tests {
         assert!(t.contains('o'), "ascii disabled marker:\n{t}");
         assert!(t.contains("= source"), "ascii mirror source:\n{t}");
         assert!(t.contains("= target"), "ascii mirror target:\n{t}");
+        // Mirror mode replaces both overlap and pending header indicators.
+        let header = t.lines().next().unwrap();
+        assert!(header.contains("mirror mode"), "{header}");
+        assert!(!header.contains("overlap"), "{header}");
+        assert!(!header.contains("pending"), "{header}");
     }
 }
 
@@ -854,51 +831,61 @@ mod apply_report_tests {
     }
 
     #[test]
-    fn empty_report_is_no_changes() {
-        let report = ApplyPendingReport::default();
-        let (msg, kind) = format_apply_report(&report, ApplyMode::Persistent);
-        assert!(msg.contains("No changes"));
-        assert_eq!(kind, StatusKind::Info);
-    }
+    fn format_apply_report_handles_empty_success_and_partial() {
+        let cases = [
+            (
+                ApplyPendingReport::default(),
+                ApplyMode::Persistent,
+                StatusKind::Info,
+                vec!["No changes"],
+                vec![],
+            ),
+            (
+                ApplyPendingReport {
+                    mode: Some(ApplyMode::Persistent),
+                    applied: vec![crate::core::AppliedEntry {
+                        name: "eDP-1".into(),
+                        changes: vec![change("Position")],
+                    }],
+                    failed: vec![],
+                    notes: vec![],
+                },
+                ApplyMode::Persistent,
+                StatusKind::Success,
+                vec!["eDP-1", "1"],
+                vec!["HDMI-A-1"],
+            ),
+            (
+                ApplyPendingReport {
+                    mode: Some(ApplyMode::Live),
+                    applied: vec![crate::core::AppliedEntry {
+                        name: "eDP-1".into(),
+                        changes: vec![change("Position")],
+                    }],
+                    failed: vec![crate::core::FailedEntry {
+                        name: "HDMI-A-1".into(),
+                        changes: vec![change("Scale")],
+                        error: "boom".into(),
+                    }],
+                    notes: vec![],
+                },
+                ApplyMode::Live,
+                StatusKind::Warning,
+                vec!["1 of 2", "eDP-1", "HDMI-A-1"],
+                vec![],
+            ),
+        ];
 
-    #[test]
-    fn success_names_applied_outputs_not_selection() {
-        let report = ApplyPendingReport {
-            mode: Some(ApplyMode::Persistent),
-            applied: vec![crate::core::AppliedEntry {
-                name: "eDP-1".into(),
-                changes: vec![change("Position")],
-            }],
-            failed: vec![],
-            notes: vec![],
-        };
-        let (msg, kind) = format_apply_report(&report, ApplyMode::Persistent);
-        assert!(msg.contains("eDP-1"), "{msg}");
-        assert!(msg.contains('1'), "{msg}");
-        assert!(!msg.contains("HDMI-A-1"), "{msg}");
-        assert_eq!(kind, StatusKind::Success);
-    }
-
-    #[test]
-    fn partial_reports_both_sides_as_warning() {
-        let report = ApplyPendingReport {
-            mode: Some(ApplyMode::Live),
-            applied: vec![crate::core::AppliedEntry {
-                name: "eDP-1".into(),
-                changes: vec![change("Position")],
-            }],
-            failed: vec![crate::core::FailedEntry {
-                name: "HDMI-A-1".into(),
-                changes: vec![change("Scale")],
-                error: "boom".into(),
-            }],
-            notes: vec![],
-        };
-        let (msg, kind) = format_apply_report(&report, ApplyMode::Live);
-        assert!(msg.contains("1 of 2"), "{msg}");
-        assert!(msg.contains("eDP-1"), "{msg}");
-        assert!(msg.contains("HDMI-A-1"), "{msg}");
-        assert_eq!(kind, StatusKind::Warning);
+        for (report, mode, expect_kind, must_contain, must_omit) in cases {
+            let (msg, kind) = format_apply_report(&report, mode);
+            assert_eq!(kind, expect_kind, "{msg}");
+            for needle in must_contain {
+                assert!(msg.contains(needle), "missing {needle:?} in {msg:?}");
+            }
+            for needle in must_omit {
+                assert!(!msg.contains(needle), "unexpected {needle:?} in {msg:?}");
+            }
+        }
     }
 }
 

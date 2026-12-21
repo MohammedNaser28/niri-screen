@@ -158,10 +158,7 @@ impl ColorChoice {
         match self {
             Self::Always => true,
             Self::Never => false,
-            Self::Auto => env
-                .get("NDM_COLOR")
-                .and_then(|v| Self::parse(v))
-                == Some(Self::Always),
+            Self::Auto => env.get("NDM_COLOR").and_then(|v| Self::parse(v)) == Some(Self::Always),
         }
     }
 }
@@ -366,6 +363,14 @@ mod tests {
         Role::Title,
     ];
 
+    const HUE_ROLES: [Role; 5] = [
+        Role::Accent,
+        Role::Pending,
+        Role::Ok,
+        Role::Error,
+        Role::Muted,
+    ];
+
     const ALL_GLYPHS: [Glyph; 8] = [
         Glyph::Cursor,
         Glyph::Focused,
@@ -377,15 +382,133 @@ mod tests {
         Glyph::Hatch,
     ];
 
+    type EnvPairs<'a> = &'a [(&'a str, &'a str)];
+
+    fn env(pairs: EnvPairs<'_>) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect()
+    }
+
     #[test]
-    fn no_color_emits_no_color_and_nontrivial_roles_carry_modifiers() {
-        let p = Palette {
-            color: false,
+    fn color_palettes_have_distinct_hues_and_no_background_fills() {
+        let ansi = Palette {
+            color: true,
             unicode: true,
             kind: PaletteKind::Ansi,
         };
+        let rgb = Palette {
+            color: true,
+            unicode: true,
+            kind: PaletteKind::Rgb,
+        };
+
+        // Expected foreground hues and modifiers in Ansi16 and Rgb.
+        let expected_ansi = [
+            (Role::Muted, Some(Color::DarkGray), Modifier::empty()),
+            (Role::Accent, Some(Color::Cyan), Modifier::BOLD),
+            (Role::Cursor, Some(Color::Cyan), Modifier::BOLD),
+            (Role::Pending, Some(Color::Yellow), Modifier::empty()),
+            (Role::Ok, Some(Color::Green), Modifier::empty()),
+            (Role::Error, Some(Color::Red), Modifier::BOLD),
+            (Role::Body, None, Modifier::empty()),
+            (Role::Title, None, Modifier::REVERSED | Modifier::BOLD),
+        ];
+        for (role, fg, mods) in expected_ansi {
+            let s = ansi.style(role);
+            assert_eq!(s.fg, fg, "ansi {role:?} fg");
+            assert!(s.add_modifier.contains(mods), "ansi {role:?} mods");
+        }
+
+        let expected_rgb = [
+            (
+                Role::Muted,
+                Some(Color::Rgb(138, 155, 159)),
+                Modifier::empty(),
+            ),
+            (Role::Accent, Some(Color::Rgb(95, 208, 224)), Modifier::BOLD),
+            (Role::Cursor, Some(Color::Rgb(95, 208, 224)), Modifier::BOLD),
+            (
+                Role::Pending,
+                Some(Color::Rgb(232, 196, 106)),
+                Modifier::empty(),
+            ),
+            (Role::Ok, Some(Color::Rgb(134, 212, 147)), Modifier::empty()),
+            (Role::Error, Some(Color::Rgb(242, 122, 130)), Modifier::BOLD),
+        ];
+        for (role, fg, mods) in expected_rgb {
+            let s = rgb.style(role);
+            assert_eq!(s.fg, fg, "rgb {role:?} fg");
+            assert!(s.add_modifier.contains(mods), "rgb {role:?} mods");
+        }
+        assert_eq!(rgb.style(Role::Body), ansi.style(Role::Body));
+        assert_eq!(rgb.style(Role::Title), ansi.style(Role::Title));
+
+        for p in [ansi, rgb] {
+            // Pairwise distinct semantic hues and zero background fills anywhere.
+            let fgs: Vec<Option<Color>> = HUE_ROLES.iter().map(|r| p.style(*r).fg).collect();
+            for (i, a) in fgs.iter().enumerate() {
+                assert!(a.is_some(), "{:?} {:?} has no fg", p.kind, HUE_ROLES[i]);
+                for b in fgs.iter().skip(i + 1) {
+                    assert_ne!(a, b, "{:?} hue roles collide: {fgs:?}", p.kind);
+                }
+            }
+            for role in ALL_ROLES {
+                assert!(p.style(role).bg.is_none(), "{:?} {role:?} has bg", p.kind);
+            }
+
+            // Selection/focus/canvas styles distinguish states without filling backgrounds.
+            let normal = p.output_style(false, false);
+            let selected = p.output_style(true, false);
+            let focused = p.output_style(false, true);
+            let both = p.output_style(true, true);
+            assert_eq!(normal, Style::default());
+            assert_ne!(selected, normal);
+            assert_ne!(focused, normal);
+            assert_ne!(both, selected);
+
+            assert_eq!(
+                p.canvas_style(true, false, false, false),
+                p.style(Role::Accent)
+            );
+            assert_eq!(
+                p.canvas_style(false, false, false, false),
+                p.style(Role::Muted)
+            );
+            assert_eq!(
+                p.canvas_style(false, true, false, false),
+                p.style(Role::Muted),
+                "niri-focused is marked by the label glyph, not the border"
+            );
+            assert_ne!(
+                p.canvas_style(true, true, false, false),
+                p.canvas_style(true, false, false, false)
+            );
+            assert_eq!(
+                p.canvas_style(false, false, true, false),
+                p.style(Role::Pending).add_modifier(Modifier::BOLD)
+            );
+            assert_eq!(
+                p.canvas_style(false, false, false, true),
+                p.style(Role::Cursor)
+            );
+
+            for (sel, foc) in [(false, false), (true, false), (false, true), (true, true)] {
+                assert!(p.output_style(sel, foc).bg.is_none());
+                for (mov, hov) in [(false, false), (true, false), (false, true)] {
+                    assert!(p.canvas_style(sel, foc, mov, hov).bg.is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn no_color_and_dumb_mono_emit_zero_colors_and_respect_precedence() {
+        // Color-off styles emit neither fg nor bg, and every nontrivial role has a modifier.
+        let mono = Palette::new(false, true);
         for role in ALL_ROLES {
-            let style = p.style(role);
+            let style = mono.style(role);
             assert!(style.fg.is_none(), "{role:?} emitted fg {style:?}");
             assert!(style.bg.is_none(), "{role:?} emitted bg {style:?}");
             if !matches!(role, Role::Body | Role::Ok) {
@@ -396,231 +519,178 @@ mod tests {
                 );
             }
         }
-    }
 
-    #[test]
-    fn color_roles_use_ansi16_and_no_backgrounds() {
-        let p = Palette {
-            color: true,
-            unicode: true,
-            kind: PaletteKind::Ansi,
-        };
-        assert_eq!(p.style(Role::Muted).fg, Some(Color::DarkGray));
-        assert_eq!(p.style(Role::Accent).fg, Some(Color::Cyan));
-        assert!(p.style(Role::Accent).add_modifier.contains(Modifier::BOLD));
-        assert_eq!(p.style(Role::Cursor).fg, Some(Color::Cyan));
-        assert_eq!(p.style(Role::Pending).fg, Some(Color::Yellow));
-        assert_eq!(p.style(Role::Ok).fg, Some(Color::Green));
-        assert_eq!(p.style(Role::Error).fg, Some(Color::Red));
-        assert!(p.style(Role::Error).add_modifier.contains(Modifier::BOLD));
-        assert!(p
-            .style(Role::Title)
-            .add_modifier
-            .contains(Modifier::REVERSED | Modifier::BOLD));
-        for role in ALL_ROLES {
-            assert!(p.style(role).bg.is_none(), "{role:?} has a background");
+        // Color detection precedence: flag > NDM_COLOR > NO_COLOR / TERM=dumb > TTY.
+        let cases: &[(EnvPairs<'_>, bool, Option<ColorChoice>, bool)] = &[
+            (&[("TERM", "alacritty")], true, None, true),
+            (&[("TERM", "xterm-256color")], true, None, true),
+            (&[("TERM", "dumb")], true, None, false),
+            (&[("TERM", "alacritty"), ("NO_COLOR", "")], true, None, true),
+            (
+                &[("TERM", "alacritty"), ("NO_COLOR", "1")],
+                true,
+                None,
+                false,
+            ),
+            (&[("TERM", "alacritty")], false, None, false),
+            (
+                &[("TERM", "alacritty"), ("NO_COLOR", "1")],
+                true,
+                Some(ColorChoice::Always),
+                true,
+            ),
+            (
+                &[("TERM", "alacritty")],
+                true,
+                Some(ColorChoice::Never),
+                false,
+            ),
+            (
+                &[("TERM", "dumb"), ("NDM_COLOR", "always")],
+                false,
+                None,
+                true,
+            ),
+            (
+                &[("TERM", "dumb"), ("NDM_COLOR", "always")],
+                true,
+                Some(ColorChoice::Never),
+                false,
+            ),
+            (
+                &[("TERM", "alacritty"), ("NDM_COLOR", "never")],
+                true,
+                None,
+                false,
+            ),
+            (
+                &[("TERM", "alacritty"), ("NDM_COLOR", "never")],
+                true,
+                Some(ColorChoice::Always),
+                true,
+            ),
+            (
+                &[("TERM", "alacritty"), ("NO_COLOR", "1")],
+                true,
+                Some(ColorChoice::Auto),
+                false,
+            ),
+        ];
+        for &(pairs, tty, choice, expect) in cases {
+            let p = Palette::detect_from(&env(pairs), tty, choice, None);
+            assert_eq!(p.color, expect, "env={pairs:?} tty={tty} choice={choice:?}");
         }
-    }
 
-    #[test]
-    fn each_glyph_has_exactly_one_meaning() {
-        let unicode: Vec<_> = ALL_GLYPHS.iter().map(|g| g.unicode()).collect();
-        let ascii: Vec<_> = ALL_GLYPHS.iter().map(|g| g.ascii()).collect();
-        for (i, a) in unicode.iter().enumerate() {
-            for b in unicode.iter().skip(i + 1) {
-                assert_ne!(a, b, "unicode glyphs collide: {unicode:?}");
-            }
-        }
-        for (i, a) in ascii.iter().enumerate() {
-            for b in ascii.iter().skip(i + 1) {
-                assert_ne!(a, b, "ascii glyphs collide: {ascii:?}");
-            }
-        }
-        assert_eq!(unicode, vec!["▸", "●", "○", "~", "✓", "!", "⧉", "░"]);
-        assert_eq!(ascii, vec![">", "*", "o", "~", "+", "!", "=", "#"]);
-        let uni = Palette {
-            color: true,
-            unicode: true,
-            kind: PaletteKind::Ansi,
-        };
-        let asc = Palette {
-            color: true,
-            unicode: false,
-            kind: PaletteKind::Ansi,
-        };
-        for g in ALL_GLYPHS {
-            assert_eq!(uni.glyph(g), g.unicode());
-            assert_eq!(asc.glyph(g), g.ascii());
-        }
-    }
+        let vetoed = env(&[("TERM", "alacritty"), ("NO_COLOR", "1")]);
+        let ndm_always = env(&[("TERM", "dumb"), ("NDM_COLOR", "always")]);
+        assert!(ColorChoice::Always.is_always(&vetoed));
+        assert!(ColorChoice::Auto.is_always(&ndm_always));
+        assert!(!ColorChoice::Never.is_always(&ndm_always));
 
-    #[test]
-    fn output_style_distinguishes_states_by_style_only() {
-        let theme = Palette {
-            color: true,
-            unicode: true,
-            kind: PaletteKind::Ansi,
-        };
-        let normal = theme.output_style(false, false);
-        let selected = theme.output_style(true, false);
-        let focused = theme.output_style(false, true);
-        let both = theme.output_style(true, true);
-        assert_ne!(selected, normal);
-        assert_ne!(focused, normal);
-        assert_ne!(both, selected);
-        assert_eq!(normal, Style::default());
-    }
-
-    #[test]
-    fn canvas_style_selected_is_accent_others_muted() {
-        let theme = Palette {
-            color: true,
-            unicode: true,
-            kind: PaletteKind::Ansi,
-        };
-        assert_eq!(
-            theme.canvas_style(true, false, false, false),
-            theme.style(Role::Accent)
-        );
-        assert_eq!(
-            theme.canvas_style(false, false, false, false),
-            theme.style(Role::Muted)
-        );
-        assert_eq!(
-            theme.canvas_style(false, true, false, false),
-            theme.style(Role::Muted),
-            "niri-focused is marked by the label glyph, not the border"
-        );
-        assert_ne!(
-            theme.canvas_style(true, true, false, false),
-            theme.canvas_style(true, false, false, false)
-        );
-        assert_eq!(
-            theme.canvas_style(false, false, true, false),
-            theme.style(Role::Pending).add_modifier(Modifier::BOLD)
-        );
-        assert_eq!(
-            theme.canvas_style(false, false, false, true),
-            theme.style(Role::Cursor)
-        );
-    }
-
-    #[test]
-    fn selection_styles_never_fill_a_background() {
-        let theme = Palette {
-            color: true,
-            unicode: true,
-            kind: PaletteKind::Ansi,
-        };
-        for (selected, focused) in [(false, false), (true, false), (false, true), (true, true)] {
-            assert!(
-                theme.output_style(selected, focused).bg.is_none(),
-                "selected={selected} focused={focused}"
-            );
-            for (moving, hovered) in [(false, false), (true, false), (false, true)] {
+        // Color-off rules beat PaletteKind::Rgb: zero fg/bg emitted.
+        for (pairs, choice) in [
+            (
+                &[
+                    ("TERM", "alacritty"),
+                    ("COLORTERM", "truecolor"),
+                    ("NO_COLOR", "1"),
+                ][..],
+                None,
+            ),
+            (&[("TERM", "dumb"), ("COLORTERM", "truecolor")][..], None),
+            (
+                &[("TERM", "alacritty"), ("COLORTERM", "truecolor")][..],
+                Some(ColorChoice::Never),
+            ),
+        ] {
+            let p = Palette::detect_from(&env(pairs), true, choice, Some(PaletteKind::Rgb));
+            assert!(!p.color, "{pairs:?} {choice:?}");
+            for role in ALL_ROLES {
+                let s = p.style(role);
                 assert!(
-                    theme
-                        .canvas_style(selected, focused, moving, hovered)
-                        .bg
-                        .is_none(),
-                    "selected={selected} focused={focused} moving={moving} hovered={hovered}"
+                    s.fg.is_none() && s.bg.is_none(),
+                    "{role:?} leaked color: {s:?}"
                 );
             }
         }
     }
 
-    fn env(pairs: &[(&str, &str)]) -> std::collections::HashMap<String, String> {
-        pairs
-            .iter()
-            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
-            .collect()
-    }
-
     #[test]
-    fn detect_from_injected_env() {
-        // TERM variants on a TTY.
-        assert!(Palette::detect_from(&env(&[("TERM", "alacritty")]), true, None, None).color);
-        assert!(Palette::detect_from(&env(&[("TERM", "xterm-256color")]), true, None, None).color);
-        assert!(!Palette::detect_from(&env(&[("TERM", "dumb")]), true, None, None).color);
-        // NO_COLOR: empty allows color, non-empty vetoes it.
-        assert!(Palette::detect_from(&env(&[("TERM", "alacritty"), ("NO_COLOR", "")]), true, None, None).color);
-        assert!(!Palette::detect_from(&env(&[("TERM", "alacritty"), ("NO_COLOR", "1")]), true, None, None).color);
-        // No TTY: no color unless forced.
-        assert!(!Palette::detect_from(&env(&[("TERM", "alacritty")]), false, None, None).color);
-    }
-
-    #[test]
-    fn detect_precedence_flag_beats_ndm_color_beats_vetoes() {
-        let vetoed = env(&[("TERM", "alacritty"), ("NO_COLOR", "1")]);
-        assert!(Palette::detect_from(&vetoed, true, Some(ColorChoice::Always), None).color);
-        assert!(!Palette::detect_from(&env(&[("TERM", "alacritty")]), true, Some(ColorChoice::Never), None).color);
-        // NDM_COLOR beats the vetoes but loses to the flag.
-        let ndm_always = env(&[("TERM", "dumb"), ("NDM_COLOR", "always")]);
-        assert!(Palette::detect_from(&ndm_always, false, None, None).color);
-        assert!(!Palette::detect_from(&ndm_always, true, Some(ColorChoice::Never), None).color);
-        let ndm_never = env(&[("TERM", "alacritty"), ("NDM_COLOR", "never")]);
-        assert!(!Palette::detect_from(&ndm_never, true, None, None).color);
-        assert!(Palette::detect_from(&ndm_never, true, Some(ColorChoice::Always), None).color);
-        // Auto flag falls through to env resolution.
-        assert!(!Palette::detect_from(&vetoed, true, Some(ColorChoice::Auto), None).color);
-        assert!(ColorChoice::Always.is_always(&vetoed));
-        assert!(ColorChoice::Auto.is_always(&ndm_always));
-        assert!(!ColorChoice::Never.is_always(&ndm_always));
-    }
-
-    const HUE_ROLES: [Role; 5] = [
-        Role::Accent,
-        Role::Pending,
-        Role::Ok,
-        Role::Error,
-        Role::Muted,
-    ];
-
-    #[test]
-    fn hue_roles_pairwise_distinct_in_both_palettes() {
-        for kind in [PaletteKind::Ansi, PaletteKind::Rgb] {
-            let p = Palette {
-                color: true,
-                unicode: true,
-                kind,
-            };
-            let fgs: Vec<Option<Color>> = HUE_ROLES.iter().map(|r| p.style(*r).fg).collect();
-            for (i, a) in fgs.iter().enumerate() {
-                assert!(a.is_some(), "{kind:?} {:?} has no fg", HUE_ROLES[i]);
-                for b in fgs.iter().skip(i + 1) {
-                    assert_ne!(a, b, "{kind:?} hue roles collide: {fgs:?}");
-                }
-            }
+    fn palette_kind_precedence_and_truecolor_fallback() {
+        let cases: &[(EnvPairs<'_>, Option<PaletteKind>, PaletteKind)] = &[
+            (
+                &[("TERM", "alacritty"), ("COLORTERM", "truecolor")],
+                None,
+                PaletteKind::Rgb,
+            ),
+            (&[("TERM", "alacritty")], None, PaletteKind::Ansi),
+            (
+                &[
+                    ("TERM", "alacritty"),
+                    ("COLORTERM", "truecolor"),
+                    ("NDM_PALETTE", "rgb"),
+                ],
+                None,
+                PaletteKind::Rgb,
+            ),
+            (
+                &[
+                    ("TERM", "alacritty"),
+                    ("COLORTERM", "truecolor"),
+                    ("NDM_PALETTE", "ansi"),
+                ],
+                None,
+                PaletteKind::Ansi,
+            ),
+            (
+                &[
+                    ("TERM", "alacritty"),
+                    ("COLORTERM", "truecolor"),
+                    ("NDM_PALETTE", "ansi"),
+                ],
+                Some(PaletteKind::Rgb),
+                PaletteKind::Rgb,
+            ),
+            (
+                &[
+                    ("TERM", "alacritty"),
+                    ("COLORTERM", "truecolor"),
+                    ("NDM_PALETTE", "rgb"),
+                ],
+                Some(PaletteKind::Ansi),
+                PaletteKind::Ansi,
+            ),
+            (
+                &[("TERM", "alacritty"), ("COLORTERM", "truecolor")],
+                Some(PaletteKind::Rgb),
+                PaletteKind::Rgb,
+            ),
+            (
+                &[("TERM", "alacritty"), ("COLORTERM", "24bit")],
+                Some(PaletteKind::Rgb),
+                PaletteKind::Rgb,
+            ),
+            (
+                &[
+                    ("TERM", "alacritty"),
+                    ("COLORTERM", "truecolor"),
+                    ("NDM_PALETTE", "bogus"),
+                ],
+                None,
+                PaletteKind::Rgb,
+            ),
+            (
+                &[("TERM", "alacritty"), ("NDM_PALETTE", "rgb")],
+                None,
+                PaletteKind::Ansi,
+            ),
+        ];
+        for &(pairs, flag, expect) in cases {
+            let p = Palette::detect_from(&env(pairs), true, None, flag);
+            assert_eq!(p.kind, expect, "env={pairs:?} flag={flag:?}");
         }
-    }
 
-    #[test]
-    fn rgb_palette_emits_truecolor_values() {
-        let p = Palette {
-            color: true,
-            unicode: true,
-            kind: PaletteKind::Rgb,
-        };
-        assert_eq!(p.style(Role::Accent).fg, Some(Color::Rgb(95, 208, 224)));
-        assert!(p.style(Role::Accent).add_modifier.contains(Modifier::BOLD));
-        assert_eq!(p.style(Role::Cursor).fg, Some(Color::Rgb(95, 208, 224)));
-        assert!(p.style(Role::Cursor).add_modifier.contains(Modifier::BOLD));
-        assert_eq!(p.style(Role::Pending).fg, Some(Color::Rgb(232, 196, 106)));
-        assert_eq!(p.style(Role::Ok).fg, Some(Color::Rgb(134, 212, 147)));
-        assert_eq!(p.style(Role::Error).fg, Some(Color::Rgb(242, 122, 130)));
-        assert!(p.style(Role::Error).add_modifier.contains(Modifier::BOLD));
-        assert_eq!(p.style(Role::Muted).fg, Some(Color::Rgb(138, 155, 159)));
-        // Body / Title unchanged across palettes.
-        let a = Palette::new(true, true);
-        assert_eq!(p.style(Role::Body), a.style(Role::Body));
-        assert_eq!(p.style(Role::Title), a.style(Role::Title));
-        for role in ALL_ROLES {
-            assert!(p.style(role).bg.is_none(), "{role:?} has a background");
-        }
-    }
-
-    #[test]
-    fn rgb_without_truecolor_falls_back_to_ansi() {
+        // Without truecolor/24bit, explicit Rgb falls back to exact Ansi styles.
         let ansi = Palette::new(true, true);
         for extra in [
             vec![],
@@ -637,71 +707,59 @@ mod tests {
                 assert_eq!(p.style(role), ansi.style(role), "{pairs:?} {role:?}");
             }
         }
-        // Env-requested rgb also falls back without truecolor.
-        let p = Palette::detect_from(
-            &env(&[("TERM", "alacritty"), ("NDM_PALETTE", "rgb")]),
-            true,
-            None,
-            None,
-        );
-        assert_eq!(p.kind, PaletteKind::Ansi);
     }
 
     #[test]
-    fn palette_kind_precedence_table() {
-        let tc = |extra: &[(&str, &str)]| {
-            let mut pairs = vec![("TERM", "alacritty"), ("COLORTERM", "truecolor")];
-            pairs.extend_from_slice(extra);
-            env(&pairs)
-        };
-        let kind = |e: &std::collections::HashMap<String, String>, flag: Option<PaletteKind>| {
-            Palette::detect_from(e, true, None, flag).kind
-        };
-        // Default is the fixed rgb palette (truecolor present here);
-        // without COLORTERM=truecolor/24bit the default falls back to ansi.
-        assert_eq!(kind(&tc(&[]), None), PaletteKind::Rgb);
-        assert_eq!(
-            kind(&env(&[("TERM", "alacritty")]), None),
-            PaletteKind::Ansi
-        );
-        // Env beats default in both directions.
-        assert_eq!(kind(&tc(&[("NDM_PALETTE", "rgb")]), None), PaletteKind::Rgb);
-        assert_eq!(kind(&tc(&[("NDM_PALETTE", "ansi")]), None), PaletteKind::Ansi);
-        // Flag beats env, both directions.
-        assert_eq!(
-            kind(&tc(&[("NDM_PALETTE", "ansi")]), Some(PaletteKind::Rgb)),
-            PaletteKind::Rgb
-        );
-        assert_eq!(
-            kind(&tc(&[("NDM_PALETTE", "rgb")]), Some(PaletteKind::Ansi)),
-            PaletteKind::Ansi
-        );
-        assert_eq!(kind(&tc(&[]), Some(PaletteKind::Rgb)), PaletteKind::Rgb);
-        // 24bit spelling counts as truecolor; unknown values fall through.
-        let e24 = env(&[("TERM", "alacritty"), ("COLORTERM", "24bit")]);
-        assert_eq!(kind(&e24, Some(PaletteKind::Rgb)), PaletteKind::Rgb);
-        assert_eq!(
-            kind(&tc(&[("NDM_PALETTE", "bogus")]), None),
-            PaletteKind::Rgb
-        );
-        // Color-off rules still win over palette: no fg is emitted.
-        for color_off in [
-            tc(&[("NO_COLOR", "1")]),
-            env(&[("TERM", "dumb"), ("COLORTERM", "truecolor")]),
-        ] {
-            let p = Palette::detect_from(&color_off, true, None, Some(PaletteKind::Rgb));
-            assert!(!p.color, "{color_off:?}");
-            for role in ALL_ROLES {
-                assert!(p.style(role).fg.is_none(), "{role:?} emitted fg: {color_off:?}");
+    fn glyphs_are_unique_and_fall_back_to_ascii() {
+        let unicode: Vec<_> = ALL_GLYPHS.iter().map(|g| g.unicode()).collect();
+        let ascii: Vec<_> = ALL_GLYPHS.iter().map(|g| g.ascii()).collect();
+        for (i, a) in unicode.iter().enumerate() {
+            for b in unicode.iter().skip(i + 1) {
+                assert_ne!(a, b, "unicode glyphs collide: {unicode:?}");
             }
         }
-        let never = Palette::detect_from(
-            &tc(&[]),
-            true,
-            Some(ColorChoice::Never),
-            Some(PaletteKind::Rgb),
+        for (i, a) in ascii.iter().enumerate() {
+            for b in ascii.iter().skip(i + 1) {
+                assert_ne!(a, b, "ascii glyphs collide: {ascii:?}");
+            }
+        }
+        assert_eq!(unicode, vec!["▸", "●", "○", "~", "✓", "!", "⧉", "░"]);
+        assert_eq!(ascii, vec![">", "*", "o", "~", "+", "!", "=", "#"]);
+
+        let uni = Palette::new(true, true);
+        let asc = Palette::new(true, false);
+        for g in ALL_GLYPHS {
+            assert_eq!(uni.glyph(g), g.unicode());
+            assert_eq!(asc.glyph(g), g.ascii());
+        }
+
+        // Dumb terminals and non-UTF-8 locales fall back to ASCII glyphs.
+        assert!(
+            Palette::detect_from(
+                &env(&[("TERM", "alacritty"), ("LANG", "en_US.UTF-8")]),
+                true,
+                None,
+                None
+            )
+            .unicode
         );
-        assert!(!never.color);
-        assert!(never.style(Role::Accent).fg.is_none());
+        assert!(
+            !Palette::detect_from(
+                &env(&[("TERM", "dumb"), ("LANG", "en_US.UTF-8")]),
+                true,
+                None,
+                None
+            )
+            .unicode
+        );
+        assert!(
+            !Palette::detect_from(
+                &env(&[("TERM", "alacritty"), ("LANG", "C")]),
+                true,
+                None,
+                None
+            )
+            .unicode
+        );
     }
 }
