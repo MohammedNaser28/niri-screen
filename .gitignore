@@ -1,2 +1,10 @@
-target/ 
- .idea/
+/target/
+.idea/
+
+# AUR package build artifacts (aur-package/)
+/aur-package/src/
+/aur-package/pkg/
+/aur-package/*.pkg.tar.*
+/aur-package/niri-screen-*/
+/aur-package/*.tar.gz
+*.pkg.tar.zst

@@ -1,0 +1,16 @@
+pkgbase = niri-screen
+	pkgdesc = Terminal-first Niri display manager (TUI and CLI)
+	pkgver = 1.1.1
+	pkgrel = 1
+	url = https://github.com/MohammedNaser28/niri-screen
+	arch = x86_64
+	arch = aarch64
+	license = MIT
+	makedepends = cargo
+	depends = glibc
+	depends = libgcc
+	depends = niri
+	source = niri-screen-1.1.1.tar.gz::https://crates.io/api/v1/crates/niri-screen/1.1.1/download
+	sha256sums = 197769a1c21eeda75c1f04cc20333fe7cec6797b833041ac00d653e1f85a4820
+
+pkgname = niri-screen

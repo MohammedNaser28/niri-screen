@@ -1,0 +1,33 @@
+# Maintainer: Mohammed Naser <MohammedNaser2826@gmail.com>
+pkgname=niri-screen
+pkgver=1.1.1
+pkgrel=1
+pkgdesc="Terminal-first Niri display manager (TUI and CLI)"
+arch=('x86_64' 'aarch64')
+url="https://github.com/MohammedNaser28/niri-screen"
+license=('MIT')
+depends=('glibc' 'libgcc' 'niri')
+makedepends=('cargo')
+source=("$pkgname-$pkgver.tar.gz::https://crates.io/api/v1/crates/$pkgname/$pkgver/download")
+sha256sums=('197769a1c21eeda75c1f04cc20333fe7cec6797b833041ac00d653e1f85a4820')
+
+prepare() {
+  cd "$pkgname-$pkgver"
+  cargo fetch --locked --target "$CARCH-unknown-linux-gnu"
+}
+
+build() {
+  cd "$pkgname-$pkgver"
+  cargo build --release --frozen --target "$CARCH-unknown-linux-gnu"
+}
+
+check() {
+  cd "$pkgname-$pkgver"
+  cargo test --release --frozen --target "$CARCH-unknown-linux-gnu"
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  install -Dm755 "target/$CARCH-unknown-linux-gnu/release/nscr" "$pkgdir/usr/bin/nscr"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
